@@ -13,6 +13,7 @@
 #include <memory>
 
 class QEventLoopLocker;
+class QTemporaryDir;
 
 // The app's state and work: the repository's files, the open file, git status
 // and history, scripts and the asynchronous git/opencode/terminal/script
@@ -35,6 +36,14 @@ class Backend : public QObject {
     Q_PROPERTY(QString diffText READ diffText NOTIFY diffChanged)
     Q_PROPERTY(QString diffPath READ diffPath NOTIFY diffChanged)
     Q_PROPERTY(QString currentFile READ currentFile NOTIFY currentFileChanged)
+    Q_PROPERTY(QString currentFileKind READ currentFileKind NOTIFY previewChanged)
+    Q_PROPERTY(QString currentFileUrl READ currentFileUrl NOTIFY previewChanged)
+    Q_PROPERTY(int fileRevision READ fileRevision NOTIFY previewChanged)
+    Q_PROPERTY(int pdfPage READ pdfPage NOTIFY previewChanged)
+    Q_PROPERTY(int pdfPageCount READ pdfPageCount NOTIFY previewChanged)
+    Q_PROPERTY(QString pdfImageUrl READ pdfImageUrl NOTIFY previewChanged)
+    Q_PROPERTY(bool pdfLoading READ pdfLoading NOTIFY previewChanged)
+    Q_PROPERTY(QString pdfError READ pdfError NOTIFY previewChanged)
     Q_PROPERTY(QString fileContent READ fileContent NOTIFY fileContentChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
@@ -67,6 +76,14 @@ public:
     QString diffText() const { return m_diffText; }
     QString diffPath() const { return m_diffPath; }
     QString currentFile() const { return m_currentFile; }
+    QString currentFileKind() const { return m_currentFileKind; }
+    QString currentFileUrl() const { return m_currentFileUrl; }
+    int fileRevision() const { return m_fileRevision; }
+    int pdfPage() const { return m_pdfPage; }
+    int pdfPageCount() const { return m_pdfPageCount; }
+    QString pdfImageUrl() const { return m_pdfImageUrl; }
+    bool pdfLoading() const { return m_pdfLoading; }
+    QString pdfError() const { return m_pdfError; }
     QString fileContent() const { return m_fileContent; }
     bool busy() const { return m_busyCount > 0; }
     QString message() const;
@@ -80,6 +97,7 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void openFile(const QString &path);
     Q_INVOKABLE void reloadCurrent();
+    Q_INVOKABLE void goToPdfPage(int page);
     Q_INVOKABLE bool saveFile(const QString &text);
     Q_INVOKABLE bool createFile(const QString &path);
     Q_INVOKABLE bool renameFile(const QString &oldPath, const QString &newPath);
@@ -114,6 +132,7 @@ signals:
     void changesChanged();
     void diffChanged();
     void currentFileChanged();
+    void previewChanged();
     void fileContentChanged();
     void busyChanged();
     void messageChanged();
@@ -145,6 +164,13 @@ private:
     void finishScript(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error = {});
     void setMessage(const QString &source, const QStringList &args = {});
     void setDiff(const QString &path, const QString &text);
+    void clearCurrentFile();
+    void resetPdfState();
+    void stopPdfProcess();
+    void startPdfPreview();
+    void renderPdfPage(int page);
+    void runPdfProcess(const QString &program, const QStringList &args, int generation,
+                       std::function<void(int, const QByteArray &, const QString &)> done);
 
     QString m_repoPath;
     QString m_repoName;
@@ -163,7 +189,20 @@ private:
     QString m_diffText;
     QString m_diffPath;
     QString m_currentFile;
+    QString m_currentFileKind = "none";
+    QString m_currentFileUrl;
+    int m_fileRevision = 0;
     QString m_fileContent;
+    int m_previewGeneration = 0;
+    int m_pdfPage = 0;
+    int m_pdfPageCount = 0;
+    QString m_pdfImageUrl;
+    bool m_pdfLoading = false;
+    QString m_pdfError;
+    QProcess *m_pdfProcess = nullptr;
+    QEventLoopLocker *m_pdfLocker = nullptr;
+    std::unique_ptr<QTemporaryDir> m_pdfTempDir;
+    int m_pdfRenderCounter = 0;
     QString m_messageSource;
     QStringList m_messageArgs;
     int m_busyCount = 0;

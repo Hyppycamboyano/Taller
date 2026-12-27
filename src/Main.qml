@@ -21,8 +21,17 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
+    // Images and PDFs open in the preview surface instead of the text editor.
+    readonly property bool isImagePreview: backend.currentFileKind === "image"
+    readonly property bool isPdfPreview: backend.currentFileKind === "pdf"
+    readonly property bool isPreview: isImagePreview || isPdfPreview
+    readonly property bool isEditable: backend.currentFileKind === "text"
+    readonly property real previewScale: previewImage.status === Image.Ready
+                                          ? previewImage.displayScale : win.previewZoom
     // Unsaved means the editor text differs from what was last loaded or saved.
-    property bool dirty: editor.text !== backend.fileContent
+    property bool dirty: win.isEditable && editor.text !== backend.fileContent
+    property bool previewFit: true
+    property real previewZoom: 1.0
     property string pendingFile: ""
     property string pendingAction: ""
     property string pendingArg: ""
@@ -126,7 +135,7 @@ ApplicationWindow {
     }
 
     function saveCurrent() {
-        if (win.dirty && backend.currentFile !== "")
+        if (win.dirty && win.isEditable && backend.currentFile !== "")
             backend.saveFile(editor.text)
     }
 
@@ -371,6 +380,8 @@ ApplicationWindow {
     // --------------------------------------------------------------- find bar
 
     function openFind() {
+        if (!win.isEditable)
+            return
         win.findVisible = true
         findField.forceActiveFocus()
         findField.selectAll()
@@ -475,6 +486,12 @@ ApplicationWindow {
 
     function adjustFont(delta) {
         backend.setEditorFontDelta(backend.editorFontDelta + delta)
+    }
+
+    function changePreviewZoom(direction) {
+        const current = win.previewFit ? previewImage.fitScale : win.previewZoom
+        win.previewFit = false
+        win.previewZoom = Math.min(4, Math.max(0.25, current + direction * 0.25))
     }
 
     // ------------------------------------------------------------- dialogs
@@ -599,8 +616,15 @@ ApplicationWindow {
         function onCurrentFileChanged() {
             // Text is refreshed by onFileContentChanged; a rename only changes
             // the path, so unsaved edits must stay in the editor.
-            if (win.findVisible)
+            if (win.isPreview) {
+                win.findVisible = false
+                win.findPositions = []
+                win.findPos = 0
+            } else if (win.findVisible) {
                 win.updateFind(true)
+            }
+            win.previewFit = true
+            win.previewZoom = 1.0
             if (win.fileFilter.trim() === "")
                 win.expandAncestors(backend.currentFile)
         }
@@ -640,8 +664,24 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+F"; onActivated: win.openFind() }
     Shortcut { sequence: "Ctrl+N"; onActivated: win.openNewFileDialog() }
     Shortcut { sequence: "Ctrl+,"; onActivated: win.openSettings() }
-    Shortcut { sequence: "Ctrl+="; onActivated: win.adjustFont(1) }
-    Shortcut { sequence: "Ctrl+-"; onActivated: win.adjustFont(-1) }
+    Shortcut {
+        sequence: "Ctrl+="
+        onActivated: if (win.isPreview) win.changePreviewZoom(1); else win.adjustFont(1)
+    }
+    Shortcut {
+        sequence: "Ctrl+-"
+        onActivated: if (win.isPreview) win.changePreviewZoom(-1); else win.adjustFont(-1)
+    }
+    Shortcut {
+        sequence: "PgUp"
+        enabled: win.isPdfPreview && !backend.pdfLoading
+        onActivated: backend.goToPdfPage(backend.pdfPage - 1)
+    }
+    Shortcut {
+        sequence: "PgDown"
+        enabled: win.isPdfPreview && !backend.pdfLoading
+        onActivated: backend.goToPdfPage(backend.pdfPage + 1)
+    }
     Shortcut { sequence: "F5"; onActivated: win.previewCurrent() }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
@@ -1004,7 +1044,7 @@ ApplicationWindow {
                                     objectName: "undoButton"
                                     text: qsTr("Undo")
                                     font.pixelSize: theme.textSize
-                                    enabled: editor.canUndo
+                                    enabled: win.isEditable && editor.canUndo
                                     onClicked: editor.undo()
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Undo (Ctrl+Z)")
@@ -1013,7 +1053,7 @@ ApplicationWindow {
                                     objectName: "redoButton"
                                     text: qsTr("Redo")
                                     font.pixelSize: theme.textSize
-                                    enabled: editor.canRedo
+                                    enabled: win.isEditable && editor.canRedo
                                     onClicked: editor.redo()
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Redo (Ctrl+Shift+Z)")
@@ -1022,7 +1062,7 @@ ApplicationWindow {
                                     objectName: "findButton"
                                     text: qsTr("Find")
                                     font.pixelSize: theme.textSize
-                                    enabled: backend.currentFile !== ""
+                                    enabled: win.isEditable && backend.currentFile !== ""
                                     onClicked: win.openFind()
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Find in the file (Ctrl+F)")
@@ -1082,7 +1122,7 @@ ApplicationWindow {
                                 Button {
                                     objectName: "saveButton"
                                     text: qsTr("Save")
-                                    enabled: win.dirty && backend.currentFile !== "" && !backend.busy
+                                    enabled: win.dirty && win.isEditable && backend.currentFile !== "" && !backend.busy
                                     focusPolicy: Qt.NoFocus
                                     Material.roundedScale: theme.radius
                                     onClicked: win.saveCurrent()
@@ -1162,6 +1202,7 @@ ApplicationWindow {
                         // Editor with a fixed gutter of line numbers; the code
                         // scrolls horizontally and the gutter follows vertical scroll.
                         Rectangle {
+                            visible: !win.isPreview
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             color: theme.colors.darker_background || theme.background
@@ -1234,7 +1275,7 @@ ApplicationWindow {
                                     objectName: "editor"
                                     width: Math.max(implicitWidth, editorFlick.width)
                                     height: Math.max(implicitHeight, editorFlick.height)
-                                    readOnly: backend.currentFile === ""
+                                    readOnly: !win.isEditable
                                     wrapMode: TextEdit.NoWrap
                                     selectByMouse: true
                                     font.family: "monospace"
@@ -1263,6 +1304,206 @@ ApplicationWindow {
                                         language: backend.currentFile !== ""
                                                   ? backend.languageFor(backend.currentFile) : "text"
                                         colors: win.highlightColors
+                                    }
+                                }
+                            }
+                        }
+
+                        // Preview for images and PDF pages, with zoom and PDF
+                        // page navigation.
+                        Rectangle {
+                            id: previewPane
+                            objectName: "previewPane"
+                            visible: win.isPreview
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: theme.colors.darker_background || theme.background
+                            clip: true
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 44
+                                    color: theme.background
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12
+                                        anchors.rightMargin: 12
+                                        spacing: 6
+
+                                        Label {
+                                            objectName: "previewTitle"
+                                            text: win.isPdfPreview ? qsTr("PDF") : qsTr("Image")
+                                            font.bold: true
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+                                        CompactButton {
+                                            objectName: "pdfPreviousButton"
+                                            visible: win.isPdfPreview
+                                            text: qsTr("Previous")
+                                            font.pixelSize: theme.textSize
+                                            enabled: !backend.pdfLoading && backend.pdfPage > 0
+                                            onClicked: backend.goToPdfPage(backend.pdfPage - 1)
+                                        }
+                                        Label {
+                                            objectName: "pdfPageLabel"
+                                            visible: win.isPdfPreview
+                                            text: backend.pdfPageCount > 0
+                                                  ? qsTr("Page %1 of %2").arg(backend.pdfPage + 1).arg(backend.pdfPageCount)
+                                                  : (backend.pdfLoading ? qsTr("Loading PDF…") : "")
+                                            font.pixelSize: theme.textSize
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+                                        CompactButton {
+                                            objectName: "pdfNextButton"
+                                            visible: win.isPdfPreview
+                                            text: qsTr("Next")
+                                            font.pixelSize: theme.textSize
+                                            enabled: !backend.pdfLoading && backend.pdfPage + 1 < backend.pdfPageCount
+                                            onClicked: backend.goToPdfPage(backend.pdfPage + 1)
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        Label {
+                                            objectName: "previewInfo"
+                                            visible: win.isImagePreview && previewImage.status === Image.Ready
+                                            text: previewImage.sourceSize.width + " × " + previewImage.sourceSize.height + " px"
+                                            font.pixelSize: theme.textSize
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+                                        CompactButton {
+                                            objectName: "previewFitButton"
+                                            text: qsTr("Fit")
+                                            font.pixelSize: theme.textSize
+                                            enabled: previewImage.status === Image.Ready && !win.previewFit
+                                            onClicked: {
+                                                win.previewFit = true
+                                                win.previewZoom = 1.0
+                                            }
+                                        }
+                                        CompactButton {
+                                            objectName: "previewZoomOutButton"
+                                            text: "−"
+                                            font.pixelSize: theme.textSize
+                                            enabled: previewImage.status === Image.Ready && win.previewScale > 0.25
+                                            onClicked: win.changePreviewZoom(-1)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Zoom out (Ctrl+-)")
+                                        }
+                                        Label {
+                                            objectName: "previewZoomLabel"
+                                            Layout.minimumWidth: 46
+                                            horizontalAlignment: Text.AlignHCenter
+                                            text: Math.round(win.previewScale * 100) + "%"
+                                            font.pixelSize: theme.textSize
+                                        }
+                                        CompactButton {
+                                            objectName: "previewZoomInButton"
+                                            text: "+"
+                                            font.pixelSize: theme.textSize
+                                            enabled: previewImage.status === Image.Ready && win.previewScale < 4
+                                            onClicked: win.changePreviewZoom(1)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Zoom in (Ctrl+=)")
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    id: previewFrame
+                                    objectName: "previewFrame"
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    color: theme.colors.darker_background || theme.background
+                                    clip: true
+
+                                    Canvas {
+                                        id: checkerboard
+                                        anchors.fill: parent
+                                        visible: win.isImagePreview && previewImage.status === Image.Ready
+                                        property color colorA: theme.light ? "#f0f0f0" : "#26262b"
+                                        property color colorB: theme.light ? "#dcdcdc" : "#1d1d21"
+                                        onColorAChanged: requestPaint()
+                                        onColorBChanged: requestPaint()
+                                        onWidthChanged: requestPaint()
+                                        onHeightChanged: requestPaint()
+                                        onVisibleChanged: if (visible) requestPaint()
+                                        onPaint: {
+                                            const ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            const size = 16
+                                            for (let y = 0; y < height; y += size) {
+                                                for (let x = 0; x < width; x += size) {
+                                                    ctx.fillStyle = ((Math.floor(x / size) + Math.floor(y / size)) % 2 === 0)
+                                                            ? colorA : colorB
+                                                    ctx.fillRect(x, y, size, size)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Label {
+                                        objectName: "previewStatus"
+                                        anchors.centerIn: parent
+                                        width: Math.min(parent.width - 48, 520)
+                                        visible: win.isPdfPreview && backend.pdfError !== ""
+                                        text: backend.pdfError
+                                        wrapMode: Text.Wrap
+                                        horizontalAlignment: Text.AlignHCenter
+                                        color: theme.colors.red || theme.accent
+                                    }
+                                    Label {
+                                        objectName: "previewLoading"
+                                        anchors.centerIn: parent
+                                        visible: win.isPdfPreview && backend.pdfLoading && backend.pdfImageUrl === ""
+                                        text: qsTr("Rendering page…")
+                                        color: theme.colors.muted || theme.foreground
+                                    }
+                                    Label {
+                                        objectName: "imageErrorLabel"
+                                        anchors.centerIn: parent
+                                        width: Math.min(parent.width - 48, 520)
+                                        visible: win.isImagePreview && previewImage.status === Image.Error
+                                        text: qsTr("Could not load this image.")
+                                        wrapMode: Text.Wrap
+                                        horizontalAlignment: Text.AlignHCenter
+                                        color: theme.colors.red || theme.accent
+                                    }
+
+                                    Flickable {
+                                        id: previewFlick
+                                        objectName: "previewFlick"
+                                        anchors.fill: parent
+                                        clip: true
+                                        contentWidth: Math.max(width, previewImage.width + 48)
+                                        contentHeight: Math.max(height, previewImage.height + 48)
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                        ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                        Image {
+                                            id: previewImage
+                                            objectName: "previewImage"
+                                            x: Math.max(24, (previewFlick.width - width) / 2)
+                                            y: Math.max(24, (previewFlick.height - height) / 2)
+                                            source: win.isImagePreview
+                                                    ? backend.currentFileUrl + "?v=" + backend.fileRevision
+                                                    : (win.isPdfPreview ? backend.pdfImageUrl : "")
+                                            cache: false
+                                            asynchronous: true
+                                            smooth: true
+                                            fillMode: Image.PreserveAspectFit
+                                            readonly property real fitScale: Math.min(
+                                                1.0,
+                                                Math.max(0.05, (previewFlick.width - 48) / Math.max(1, sourceSize.width)),
+                                                Math.max(0.05, (previewFlick.height - 48) / Math.max(1, sourceSize.height)))
+                                            readonly property real displayScale: win.previewFit ? fitScale : win.previewZoom
+                                            width: Math.max(1, sourceSize.width * displayScale)
+                                            height: Math.max(1, sourceSize.height * displayScale)
+                                        }
                                     }
                                 }
                             }

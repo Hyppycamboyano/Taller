@@ -2,8 +2,9 @@
 
 Panel de trabajo para preparar y publicar el repositorio `web-profesor` sin
 salir del escritorio: explorador y editor de archivos con resaltado de sintaxis,
-estado, diff, historial y ramas de git, ejecución de scripts, edición de avisos,
-terminal y botones para abrir `opencode`.
+vista previa de imágenes y PDF, estado, diff, historial y ramas de git,
+ejecución de scripts, edición de avisos, terminal y botones para abrir
+`opencode`.
 
 ![Taller con un repositorio de ejemplo abierto](docs/screenshot.png)
 
@@ -32,6 +33,10 @@ solo en la Raspberry Pi.
   el resto con Bash), muestra su salida en directo y permite detenerlos.
 - **Avisos**: edita `avisos/avisos.txt`, inserta un encabezado con fecha y hora,
   guarda y, si existe `scripts/generar-entregas.py`, actualiza el sitio.
+- **Imágenes y PDF**: se abren en una vista previa integrada con fondo de
+  tablero, zoom (`Ctrl+=` / `Ctrl+-`), botón **Ajustar** y tamaño de la imagen.
+  Los PDF se renderizan con `poppler` y tienen botones **Anterior** /
+  **Siguiente** (o `PgUp` / `PgDn`) y contador de páginas.
 - **Previsualizar** (`F5`) abre el archivo actual en el navegador.
 - **Terminal** (`Ctrl+Shift+T`) abre una terminal en el repositorio.
 - **opencode**: **Abrir opencode** (`Ctrl+O`) lo lanza en el repositorio y
@@ -53,7 +58,8 @@ solo en la Raspberry Pi.
 | `Ctrl+Shift+O` | Abrir opencode con el archivo actual |
 | `Ctrl+Shift+T` | Abrir una terminal en el repositorio |
 | `F5` | Abrir el archivo actual en el navegador |
-| `Ctrl+=` / `Ctrl+-` | Aumentar / reducir la letra del editor |
+| `Ctrl+=` / `Ctrl+-` | Aumentar / reducir la letra del editor o el zoom de la vista previa |
+| `PgUp` / `PgDn` | Página anterior / siguiente en un PDF |
 | `Ctrl+R` | Recargar el estado de git y la lista de archivos |
 | `Ctrl+,` | Abrir ajustes |
 | `Ctrl+Q` | Salir (pregunta si hay cambios sin guardar) |
@@ -64,6 +70,7 @@ solo en la Raspberry Pi.
 - Qt 6: `qt6-base`, `qt6-declarative`
 - `git` y `opencode` en el `PATH`
 - `python3` y `bash` para los scripts del repositorio
+- `poppler` (`pdfinfo` y `pdftoppm`) para la vista previa de PDF
 - Una terminal para lanzar opencode: `xdg-terminal-exec` (el lanzador de
   terminal de Omarchy) o `foot`
 

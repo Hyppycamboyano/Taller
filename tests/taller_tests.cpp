@@ -1,9 +1,13 @@
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QPageSize>
+#include <QPainter>
+#include <QPdfWriter>
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -65,6 +69,24 @@ QString makeRepo(const QString &path) {
     runGit(path, {"add", "-A"});
     runGit(path, {"commit", "-m", "Initial"});
     return path;
+}
+
+bool makeSampleImage(const QString &path) {
+    QImage image(320, 180, QImage::Format_ARGB32);
+    image.fill(QColor("#f38d70"));
+    return image.save(path);
+}
+
+bool makeSamplePdf(const QString &path) {
+    QPdfWriter pdf(path);
+    pdf.setPageSize(QPageSize(QPageSize::A4));
+    pdf.setResolution(72);
+    QPainter painter(&pdf);
+    painter.drawText(100, 100, "Primera pagina");
+    pdf.newPage();
+    painter.drawText(100, 100, "Segunda pagina");
+    painter.end();
+    return QFileInfo::exists(path) && QFileInfo(path).size() > 100;
 }
 
 struct EnvGuard {
@@ -293,6 +315,71 @@ private slots:
         backend.openFile("image.bin");
         QCOMPARE(backend.currentFile(), QString());
         QVERIFY(backend.message().contains("Binary files cannot be edited."));
+    }
+
+    void backendPreviewsImagesAndPdfs() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(makeSampleImage(repo + "/foto.png"));
+        QVERIFY(makeSamplePdf(repo + "/documento.pdf"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Imagen y PDF"}));
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("foto.png"));
+        QVERIFY(backend.files().contains("documento.pdf"));
+
+        backend.openFile("foto.png");
+        QCOMPARE(backend.currentFile(), QString("foto.png"));
+        QCOMPARE(backend.currentFileKind(), QString("image"));
+        QCOMPARE(backend.fileContent(), QString());
+        QVERIFY(backend.message().isEmpty());
+        QVERIFY(backend.currentFileUrl().startsWith("file://"));
+        QVERIFY(backend.currentFileUrl().contains("foto.png"));
+        QVERIFY(!backend.saveFile("no se puede guardar"));
+        QVERIFY(backend.message().contains("cannot be edited"));
+        const int revision = backend.fileRevision();
+        backend.reloadCurrent();
+        QVERIFY(backend.fileRevision() > revision);
+        QCOMPARE(backend.currentFileKind(), QString("image"));
+
+        backend.openFile("README.md");
+        QCOMPARE(backend.currentFileKind(), QString("text"));
+        QCOMPARE(backend.fileContent(), QString("# Demo\n"));
+
+        backend.openFile("documento.pdf");
+        QCOMPARE(backend.currentFileKind(), QString("pdf"));
+        QCOMPARE(backend.fileContent(), QString());
+        QTRY_COMPARE(backend.pdfPageCount(), 2);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QVERIFY(backend.pdfError().isEmpty());
+        QCOMPARE(backend.pdfPage(), 0);
+        QVERIFY(backend.pdfImageUrl().startsWith("file://"));
+        const QString firstPage = QUrl(backend.pdfImageUrl()).toLocalFile();
+        QVERIFY(QFileInfo::exists(firstPage));
+        QImage rendered(firstPage);
+        QVERIFY(!rendered.isNull());
+        QVERIFY(rendered.width() > 100);
+
+        backend.goToPdfPage(1);
+        QTRY_COMPARE(backend.pdfPage(), 1);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QVERIFY(backend.pdfError().isEmpty());
+        const QString secondPage = QUrl(backend.pdfImageUrl()).toLocalFile();
+        QVERIFY(QFileInfo::exists(secondPage));
+        QVERIFY(secondPage != firstPage);
+        backend.goToPdfPage(99);
+        QCOMPARE(backend.pdfPage(), 1);
+        backend.goToPdfPage(-5);
+        QTRY_COMPARE(backend.pdfPage(), 0);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QVERIFY(QFileInfo::exists(QUrl(backend.pdfImageUrl()).toLocalFile()));
+
+        backend.openFile("foto.png");
+        QCOMPARE(backend.currentFileKind(), QString("image"));
+        QCOMPARE(backend.pdfPageCount(), 0);
+        QVERIFY(backend.pdfImageUrl().isEmpty());
+        QVERIFY(!backend.saveFile("x"));
+        QVERIFY(backend.message().contains("cannot be edited"));
     }
 
     void backendCommitsAndPushes() {
@@ -1413,6 +1500,107 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(viewButton, "clicked"));
         QTRY_VERIFY(window->property("treeMode").toBool());
         QVERIFY(hasRow("sub") && !hasRow("sub/code.txt"));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowPreviewsImagesAndPdfs() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(makeSampleImage(repo + "/foto.png"));
+        QVERIFY(makeSamplePdf(repo + "/documento.pdf"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Imagen y PDF"}));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        auto *previewPane = item(window->contentItem(), "previewPane");
+        auto *previewImage = item(window->contentItem(), "previewImage");
+        auto *previewInfo = item(window->contentItem(), "previewInfo");
+        auto *saveButton = item(window->contentItem(), "saveButton");
+        auto *zoomIn = item(window->contentItem(), "previewZoomInButton");
+        auto *zoomOut = item(window->contentItem(), "previewZoomOutButton");
+        auto *fitButton = item(window->contentItem(), "previewFitButton");
+        QVERIFY(editor && previewPane && previewImage && previewInfo && saveButton);
+        QVERIFY(zoomIn && zoomOut && fitButton);
+        QVERIFY(!previewPane->property("visible").toBool());
+
+        // Opening an image shows the preview surface, not the text editor.
+        QVERIFY(QMetaObject::invokeMethod(window, "selectFile", Q_ARG(QVariant, QString("foto.png"))));
+        QTRY_VERIFY(window->property("isImagePreview").toBool());
+        QTRY_VERIFY(previewPane->property("visible").toBool());
+        QVERIFY(!editor->isVisible());
+        QTRY_COMPARE(previewImage->property("status").toInt(), 1);
+        QCOMPARE(previewImage->property("sourceSize").toSizeF().width(), 320.0);
+        QCOMPARE(previewImage->property("sourceSize").toSizeF().height(), 180.0);
+        QTRY_VERIFY(previewInfo->property("visible").toBool());
+        QCOMPARE(previewInfo->property("text").toString(), QString("320 × 180 px"));
+        QVERIFY(!saveButton->property("enabled").toBool());
+        QVERIFY(zoomIn->property("enabled").toBool());
+        const double scaleBefore = window->property("previewScale").toDouble();
+        QVERIFY(QMetaObject::invokeMethod(zoomIn, "clicked"));
+        QTRY_VERIFY(!window->property("previewFit").toBool());
+        QVERIFY(qAbs(window->property("previewZoom").toDouble() - (scaleBefore + 0.25)) < 0.01);
+        QVERIFY(fitButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(zoomOut, "clicked"));
+        QTRY_VERIFY(qAbs(window->property("previewZoom").toDouble() - scaleBefore) < 0.01);
+        QVERIFY(QMetaObject::invokeMethod(fitButton, "clicked"));
+        QTRY_VERIFY(window->property("previewFit").toBool());
+
+        // A PDF shows page controls and renders each page through poppler.
+        QVERIFY(QMetaObject::invokeMethod(window, "selectFile", Q_ARG(QVariant, QString("documento.pdf"))));
+        QTRY_VERIFY(window->property("isPdfPreview").toBool());
+        QTRY_COMPARE(backend.pdfPageCount(), 2);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QTRY_COMPARE(previewImage->property("status").toInt(), 1);
+        auto *pageLabel = item(window->contentItem(), "pdfPageLabel");
+        auto *previousButton = item(window->contentItem(), "pdfPreviousButton");
+        auto *nextButton = item(window->contentItem(), "pdfNextButton");
+        QVERIFY(pageLabel && previousButton && nextButton);
+        QTRY_COMPARE(pageLabel->property("text").toString(), QString("Page 1 of 2"));
+        QVERIFY(!previousButton->property("enabled").toBool());
+        QVERIFY(nextButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(nextButton, "clicked"));
+        QTRY_COMPARE(backend.pdfPage(), 1);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QTRY_COMPARE(pageLabel->property("text").toString(), QString("Page 2 of 2"));
+        QTRY_VERIFY(!nextButton->property("enabled").toBool());
+        QTRY_VERIFY(previousButton->property("enabled").toBool());
+        QTRY_COMPARE(previewImage->property("status").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_PageUp);
+        QTRY_COMPARE(backend.pdfPage(), 0);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QTRY_COMPARE(pageLabel->property("text").toString(), QString("Page 1 of 2"));
+
+        // Going back to a text file restores the editor.
+        QVERIFY(QMetaObject::invokeMethod(window, "selectFile", Q_ARG(QVariant, QString("README.md"))));
+        QTRY_VERIFY(window->property("isEditable").toBool());
+        QVERIFY(!previewPane->property("visible").toBool());
+        QVERIFY(editor->isVisible());
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QCOMPARE(backend.pdfPageCount(), 0);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

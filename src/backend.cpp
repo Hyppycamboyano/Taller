@@ -6,8 +6,12 @@
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
+#include <QMimeDatabase>
+#include <QMimeType>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUrl>
 
 namespace {
@@ -36,6 +40,16 @@ QString expandHome(QString path) {
     if (path == "~" || path.startsWith("~/"))
         path = QDir::homePath() + path.mid(1);
     return QDir::cleanPath(path);
+}
+
+// Images and PDFs open in the preview surface instead of the text editor.
+QString previewKindForFile(const QString &path) {
+    const QMimeType mime = QMimeDatabase().mimeTypeForFile(QFileInfo(path));
+    if (mime.name() == QLatin1String("application/pdf"))
+        return QStringLiteral("pdf");
+    if (mime.name().startsWith(QLatin1String("image/")))
+        return QStringLiteral("image");
+    return QStringLiteral("text");
 }
 
 } // namespace
@@ -73,6 +87,7 @@ Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
 }
 
 Backend::~Backend() {
+    stopPdfProcess();
     if (m_scriptProcess) {
         m_scriptProcess->disconnect(this);
         m_scriptProcess->kill();
@@ -498,36 +513,75 @@ void Backend::openFile(const QString &path) {
         setMessage(trSource("Invalid path: %1"), {path});
         return;
     }
-    QFile file(m_repoPath + "/" + clean);
+    const QString full = m_repoPath + "/" + clean;
+    QFile file(full);
     if (!file.open(QIODevice::ReadOnly)) {
         setMessage(trSource("Could not read %1"), {clean});
         return;
     }
-    const QByteArray data = file.readAll();
-    if (data.contains('\0')) {
-        setMessage(trSource("Binary files cannot be edited."));
-        return;
+    const QString kind = previewKindForFile(full);
+    QByteArray data;
+    if (kind == "text") {
+        data = file.readAll();
+        if (data.contains('\0')) {
+            setMessage(trSource("Binary files cannot be edited."));
+            return;
+        }
     }
-    const bool changedFile = clean != m_currentFile;
+    stopPdfProcess();
+    ++m_previewGeneration;
+    resetPdfState();
+    const bool changedFile = clean != m_currentFile || kind != m_currentFileKind;
     m_currentFile = clean;
-    m_fileContent = QString::fromUtf8(data);
+    m_currentFileKind = kind;
+    m_currentFileUrl = QUrl::fromLocalFile(full).toString();
+    ++m_fileRevision;
+    m_fileContent = kind == "text" ? QString::fromUtf8(data) : QString();
     rememberFile(clean);
     if (changedFile)
         emit currentFileChanged();
     emit fileContentChanged();
+    emit previewChanged();
     setMessage({});
+    if (kind == "pdf")
+        startPdfPreview();
+}
+
+void Backend::clearCurrentFile() {
+    stopPdfProcess();
+    ++m_previewGeneration;
+    resetPdfState();
+    const bool hadFile = !m_currentFile.isEmpty() || m_currentFileKind != "none";
+    m_currentFile.clear();
+    m_currentFileKind = "none";
+    m_currentFileUrl.clear();
+    ++m_fileRevision;
+    m_fileContent.clear();
+    if (hadFile)
+        emit currentFileChanged();
+    emit fileContentChanged();
+    emit previewChanged();
 }
 
 void Backend::reloadCurrent() {
     if (m_currentFile.isEmpty())
         return;
-    QFile file(m_repoPath + "/" + m_currentFile);
+    const QString full = m_repoPath + "/" + m_currentFile;
+    QFile file(full);
     if (!file.open(QIODevice::ReadOnly)) {
         // The file may be gone after a branch switch, pull or script.
-        m_currentFile.clear();
-        m_fileContent.clear();
-        emit currentFileChanged();
-        emit fileContentChanged();
+        clearCurrentFile();
+        return;
+    }
+    if (m_currentFileKind != "text") {
+        stopPdfProcess();
+        ++m_previewGeneration;
+        resetPdfState();
+        m_currentFileUrl = QUrl::fromLocalFile(full).toString();
+        ++m_fileRevision;
+        emit previewChanged();
+        if (m_currentFileKind == "pdf")
+            startPdfPreview();
         return;
     }
     const QByteArray data = file.readAll();
@@ -543,6 +597,10 @@ void Backend::reloadCurrent() {
 bool Backend::saveFile(const QString &text) {
     if (m_currentFile.isEmpty()) {
         setMessage(trSource("No file is open."));
+        return false;
+    }
+    if (m_currentFileKind != "text") {
+        setMessage(trSource("This file cannot be edited."));
         return false;
     }
     const QString full = m_repoPath + "/" + m_currentFile;
@@ -562,6 +620,169 @@ bool Backend::saveFile(const QString &text) {
     setMessage(trSource("Saved %1"), {m_currentFile});
     refresh();
     return true;
+}
+
+void Backend::resetPdfState() {
+    m_pdfPage = 0;
+    m_pdfPageCount = 0;
+    m_pdfImageUrl.clear();
+    m_pdfLoading = false;
+    m_pdfError.clear();
+    m_pdfTempDir.reset();
+    m_pdfRenderCounter = 0;
+}
+
+void Backend::stopPdfProcess() {
+    if (m_pdfProcess) {
+        QProcess *process = m_pdfProcess;
+        m_pdfProcess = nullptr;
+        process->disconnect(this);
+        process->kill();
+        process->deleteLater();
+    }
+    if (m_pdfLocker) {
+        delete m_pdfLocker;
+        m_pdfLocker = nullptr;
+    }
+}
+
+void Backend::runPdfProcess(const QString &program, const QStringList &args, int generation,
+                            std::function<void(int, const QByteArray &, const QString &)> done) {
+    auto *process = new QProcess(this);
+    m_pdfProcess = process;
+    m_pdfLocker = new QEventLoopLocker;
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, generation, done](int code, QProcess::ExitStatus status) {
+                const QByteArray out = process->readAllStandardOutput();
+                const QString err = QString::fromUtf8(process->readAllStandardError()).trimmed();
+                if (m_pdfProcess == process) {
+                    m_pdfProcess = nullptr;
+                    delete m_pdfLocker;
+                    m_pdfLocker = nullptr;
+                }
+                process->deleteLater();
+                if (generation != m_previewGeneration)
+                    return;
+                done(status == QProcess::NormalExit ? code : -1, out, err);
+            });
+    connect(process, &QProcess::errorOccurred, this, [this, process, generation, done](QProcess::ProcessError error) {
+        // A process that failed to start never emits finished.
+        if (error != QProcess::FailedToStart)
+            return;
+        const QString message = process->errorString();
+        if (m_pdfProcess == process) {
+            m_pdfProcess = nullptr;
+            delete m_pdfLocker;
+            m_pdfLocker = nullptr;
+        }
+        process->deleteLater();
+        if (generation != m_previewGeneration)
+            return;
+        done(-1, {}, message);
+    });
+    process->start(program, args);
+}
+
+void Backend::startPdfPreview() {
+    stopPdfProcess();
+    const int generation = ++m_previewGeneration;
+    resetPdfState();
+    if (m_currentFile.isEmpty() || m_currentFileKind != "pdf")
+        return;
+    if (QStandardPaths::findExecutable("pdfinfo").isEmpty()
+        || QStandardPaths::findExecutable("pdftoppm").isEmpty()) {
+        m_pdfError = tr("PDF preview needs pdfinfo and pdftoppm from poppler.");
+        emit previewChanged();
+        return;
+    }
+    m_pdfLoading = true;
+    emit previewChanged();
+    const QString full = m_repoPath + "/" + m_currentFile;
+    runPdfProcess("pdfinfo", {full}, generation,
+                  [this, generation](int code, const QByteArray &out, const QString &err) {
+                      if (generation != m_previewGeneration)
+                          return;
+                      if (code != 0) {
+                          m_pdfLoading = false;
+                          m_pdfError = tr("Could not read the PDF: %1")
+                                           .arg(err.isEmpty() ? tr("unknown error") : err);
+                          emit previewChanged();
+                          return;
+                      }
+                      static const QRegularExpression pagesPattern(QStringLiteral("^Pages:\\s*(\\d+)"),
+                                                                   QRegularExpression::MultilineOption);
+                      const QRegularExpressionMatch match = pagesPattern.match(QString::fromUtf8(out));
+                      const int pages = match.hasMatch() ? match.captured(1).toInt() : 0;
+                      if (pages <= 0) {
+                          m_pdfLoading = false;
+                          m_pdfError = tr("The PDF has no pages.");
+                          emit previewChanged();
+                          return;
+                      }
+                      m_pdfPageCount = pages;
+                      m_pdfLoading = false;
+                      renderPdfPage(0);
+                  });
+}
+
+void Backend::renderPdfPage(int page) {
+    if (m_currentFileKind != "pdf" || m_pdfPageCount <= 0)
+        return;
+    page = qBound(0, page, m_pdfPageCount - 1);
+    stopPdfProcess();
+    const int generation = ++m_previewGeneration;
+    m_pdfPage = page;
+    m_pdfImageUrl.clear();
+    m_pdfError.clear();
+    m_pdfLoading = true;
+    emit previewChanged();
+    if (QStandardPaths::findExecutable("pdftoppm").isEmpty()) {
+        m_pdfLoading = false;
+        m_pdfError = tr("PDF preview needs pdftoppm from poppler.");
+        emit previewChanged();
+        return;
+    }
+    if (!m_pdfTempDir || !m_pdfTempDir->isValid()) {
+        m_pdfTempDir = std::make_unique<QTemporaryDir>(QDir::tempPath() + "/taller-pdf-XXXXXX");
+        if (!m_pdfTempDir->isValid()) {
+            m_pdfLoading = false;
+            m_pdfError = tr("Could not create a temporary folder for the PDF preview.");
+            emit previewChanged();
+            return;
+        }
+    }
+    const QString full = m_repoPath + "/" + m_currentFile;
+    const QString base = m_pdfTempDir->filePath(
+        QStringLiteral("page-%1-%2").arg(page + 1).arg(++m_pdfRenderCounter));
+    const QString pngPath = base + ".png";
+    runPdfProcess("pdftoppm",
+                  {"-png", "-singlefile", "-r", "144", "-f", QString::number(page + 1),
+                   "-l", QString::number(page + 1), full, base},
+                  generation,
+                  [this, generation, page, pngPath](int code, const QByteArray &, const QString &err) {
+                      if (generation != m_previewGeneration)
+                          return;
+                      m_pdfLoading = false;
+                      if (code != 0 || !QFileInfo::exists(pngPath)) {
+                          m_pdfImageUrl.clear();
+                          m_pdfError = tr("Could not render page %1: %2")
+                                           .arg(page + 1)
+                                           .arg(err.isEmpty() ? tr("unknown error") : err);
+                          emit previewChanged();
+                          return;
+                      }
+                      m_pdfImageUrl = QUrl::fromLocalFile(pngPath).toString();
+                      emit previewChanged();
+                  });
+}
+
+void Backend::goToPdfPage(int page) {
+    if (m_currentFileKind != "pdf" || m_pdfPageCount <= 0)
+        return;
+    const int target = qBound(0, page, m_pdfPageCount - 1);
+    if (target == m_pdfPage && (m_pdfLoading || !m_pdfImageUrl.isEmpty()))
+        return;
+    renderPdfPage(target);
 }
 
 bool Backend::createFile(const QString &path) {
@@ -629,7 +850,13 @@ bool Backend::renameFile(const QString &oldPath, const QString &newPath) {
     emit recentFilesChanged();
     if (m_currentFile == from) {
         m_currentFile = to;
+        m_currentFileUrl = QUrl::fromLocalFile(toFull).toString();
+        ++m_fileRevision;
         emit currentFileChanged();
+        if (m_currentFileKind == "pdf")
+            startPdfPreview();
+        else
+            emit previewChanged();
     }
     setMessage(trSource("Renamed %1 to %2"), {from, to});
     refresh();
@@ -658,12 +885,8 @@ bool Backend::deleteFile(const QString &path) {
         m_lastFile.clear();
     persistRecent();
     emit recentFilesChanged();
-    if (m_currentFile == clean) {
-        m_currentFile.clear();
-        m_fileContent.clear();
-        emit currentFileChanged();
-        emit fileContentChanged();
-    }
+    if (m_currentFile == clean)
+        clearCurrentFile();
     setMessage(trSource("Deleted %1"), {clean});
     refresh();
     return true;
@@ -689,12 +912,8 @@ bool Backend::discardFile(const QString &path) {
                 m_lastFile.clear();
             persistRecent();
             emit recentFilesChanged();
-            if (m_currentFile == clean) {
-                m_currentFile.clear();
-                m_fileContent.clear();
-                emit currentFileChanged();
-                emit fileContentChanged();
-            }
+            if (m_currentFile == clean)
+                clearCurrentFile();
             setMessage(trSource("Discarded changes in %1"), {clean});
             refresh();
             return true;
@@ -1054,6 +1273,9 @@ bool Backend::setRepoPath(const QString &path) {
     }
     if (m_scriptProcess)
         stopScript();
+    stopPdfProcess();
+    ++m_previewGeneration;
+    resetPdfState();
 
     const QStringList watched = m_watcher.files() + m_watcher.directories();
     if (!watched.isEmpty())
@@ -1075,6 +1297,9 @@ bool Backend::setRepoPath(const QString &path) {
     m_diffText.clear();
     m_diffPath.clear();
     m_currentFile.clear();
+    m_currentFileKind = "none";
+    m_currentFileUrl.clear();
+    ++m_fileRevision;
     m_fileContent.clear();
     if (m_settings) {
         m_settings->setValue("repoPath", clean);
@@ -1091,6 +1316,7 @@ bool Backend::setRepoPath(const QString &path) {
     emit historyChanged();
     emit diffChanged();
     emit currentFileChanged();
+    emit previewChanged();
     emit fileContentChanged();
     emit recentFilesChanged();
     emit editorFontChanged();
