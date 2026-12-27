@@ -13,9 +13,15 @@
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextFragment>
+#include <QTextLayout>
 #include <QtTest>
 
 #include "backend.h"
+#include "highlighter.h"
+#include "qmltypes.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -40,6 +46,15 @@ bool runGit(const QString &directory, const QStringList &args) {
            && process.exitCode() == 0;
 }
 
+QString gitOutput(const QString &directory, const QStringList &args) {
+    QProcess process;
+    process.setWorkingDirectory(directory);
+    process.start("git", args);
+    if (!process.waitForFinished(15000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+        return {};
+    return QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+}
+
 QString makeRepo(const QString &path) {
     runGit(path, {"init", "-b", "main"});
     runGit(path, {"config", "user.email", "taller@example.test"});
@@ -51,6 +66,25 @@ QString makeRepo(const QString &path) {
     runGit(path, {"commit", "-m", "Initial"});
     return path;
 }
+
+struct EnvGuard {
+    QByteArray name;
+    QByteArray old;
+    bool had = false;
+
+    explicit EnvGuard(const char *variable)
+        : name(variable), old(qgetenv(variable)), had(qEnvironmentVariableIsSet(variable)) {}
+    ~EnvGuard() { restore(); }
+
+    void set(const QByteArray &value) { qputenv(name.constData(), value); }
+    void unset() { qunsetenv(name.constData()); }
+    void restore() {
+        if (had)
+            qputenv(name.constData(), old);
+        else
+            qunsetenv(name.constData());
+    }
+};
 
 bool sawOperation(const QSignalSpy &spy, const QString &operation, bool ok) {
     for (const QList<QVariant> &call : spy) {
@@ -153,12 +187,16 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
                     ++i;
                 const QString word = code.mid(start, i - start);
                 skipSpace();
-                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                // trSource marks Backend texts that are translated when shown, so
+                // switching the language re-renders the status line.
+                if ((word != "qsTr" && word != "tr" && word != "trSource") || i >= code.size() || code[i] != '(')
                     continue;
                 ++i;
                 skipSpace();
                 if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
-                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    // The definition of trSource itself is not a translated call.
+                    if (word != "trSource")
+                        *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
                     continue;
                 }
                 QString text;
@@ -198,7 +236,10 @@ class TallerTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        registerQmlTypes();
+    }
 
     void backendLoadsRepository() {
         QTemporaryDir dir;
@@ -283,6 +324,360 @@ private slots:
         QTRY_VERIFY(sawOperation(spy, "push", true));
         QTRY_COMPARE(backend.ahead(), 0);
         QVERIFY(backend.message().contains("Changes pushed to GitHub."));
+    }
+
+    void backendCreatesRenamesAndDeletesFiles() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+
+        QVERIFY(backend.createFile("docs/nota.txt"));
+        QTRY_VERIFY(backend.files().contains("docs/nota.txt"));
+        QVERIFY(QFileInfo::exists(repo + "/docs/nota.txt"));
+        QVERIFY(!backend.createFile("docs/nota.txt"));
+        QVERIFY(backend.message().contains("Already exists"));
+        QVERIFY(!backend.createFile(".git/config"));
+        QVERIFY(!backend.createFile("../fuera.txt"));
+        QVERIFY(!QFileInfo::exists(dir.path() + "/fuera.txt"));
+
+        backend.openFile("docs/nota.txt");
+        QCOMPARE(backend.currentFile(), QString("docs/nota.txt"));
+        QVERIFY(backend.saveFile("hola\n"));
+        QVERIFY(backend.renameFile("docs/nota.txt", "docs/renombrada.txt"));
+        QTRY_COMPARE(backend.currentFile(), QString("docs/renombrada.txt"));
+        QVERIFY(backend.recentFiles().contains("docs/renombrada.txt"));
+        QVERIFY(!backend.recentFiles().contains("docs/nota.txt"));
+        QVERIFY(!QFileInfo::exists(repo + "/docs/nota.txt"));
+        QVERIFY(QFileInfo::exists(repo + "/docs/renombrada.txt"));
+        QTRY_VERIFY(backend.files().contains("docs/renombrada.txt"));
+        QCOMPARE(backend.fileContent(), QString("hola\n"));
+
+        QVERIFY(backend.deleteFile("docs/renombrada.txt"));
+        QTRY_COMPARE(backend.currentFile(), QString());
+        QVERIFY(!QFileInfo::exists(repo + "/docs/renombrada.txt"));
+        QTRY_VERIFY(!backend.files().contains("docs/renombrada.txt"));
+        QVERIFY(!backend.deleteFile("missing.txt"));
+    }
+
+    void backendDiscardsChangesPerFile() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        backend.openFile("README.md");
+        QVERIFY(backend.saveFile("# Demo\nCambio\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+
+        backend.showDiff("README.md");
+        QTRY_COMPARE(backend.diffPath(), QString("README.md"));
+        QTRY_VERIFY(backend.diffText().contains("Cambio"));
+        backend.showDiff("");
+        QTRY_COMPARE(backend.diffPath(), QString());
+        QTRY_VERIFY(backend.diffText().contains("Cambio"));
+        backend.showDiff("README.md");
+        QTRY_COMPARE(backend.diffPath(), QString("README.md"));
+
+        QVERIFY(backend.discardFile("README.md"));
+        QTRY_VERIFY(!backend.changedPaths().contains("README.md"));
+        QTRY_COMPARE(backend.fileContent(), QString("# Demo\n"));
+
+        QVERIFY(backend.createFile("nuevo.txt"));
+        backend.openFile("nuevo.txt");
+        QVERIFY(backend.saveFile("contenido nuevo\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("nuevo.txt"));
+        QVERIFY(!backend.changedPaths().contains("README.md"));
+        backend.showDiff("nuevo.txt");
+        QTRY_COMPARE(backend.diffPath(), QString("nuevo.txt"));
+        QTRY_VERIFY(backend.diffText().contains("contenido nuevo"));
+
+        QVERIFY(backend.discardFile("nuevo.txt"));
+        QTRY_VERIFY(!backend.changedPaths().contains("nuevo.txt"));
+        QVERIFY(!QFileInfo::exists(repo + "/nuevo.txt"));
+        QTRY_COMPARE(backend.currentFile(), QString());
+        backend.showDiff("nuevo.txt");
+        QVERIFY(backend.message().contains("No changes in nuevo.txt."));
+    }
+
+    void backendBranchesAndHistory() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Backend backend(repo);
+        QTRY_COMPARE(backend.branch(), QString("main"));
+        QTRY_COMPARE(backend.commits().size(), 1);
+        QCOMPARE(backend.commits().value(0).toMap().value("subject").toString(), QString("Initial"));
+
+        QSignalSpy spy(&backend, &Backend::operationFinished);
+        backend.createBranch("-mal");
+        QTRY_VERIFY(sawOperation(spy, "branch", false));
+        backend.createBranch("feature");
+        QTRY_VERIFY(sawOperation(spy, "branch", true));
+        QTRY_COMPARE(backend.branch(), QString("feature"));
+        QTRY_VERIFY(backend.branches().contains("main"));
+        QTRY_VERIFY(backend.branches().contains("feature"));
+
+        QVERIFY(backend.createFile("feature.txt"));
+        backend.openFile("feature.txt");
+        QVERIFY(backend.saveFile("solo en feature\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("feature.txt"));
+        spy.clear();
+        backend.commit("Trabajo en feature");
+        QTRY_VERIFY(sawOperation(spy, "commit", true));
+        QTRY_COMPARE(backend.changes().size(), 0);
+        QTRY_COMPARE(backend.commits().size(), 2);
+        QCOMPARE(backend.commits().value(0).toMap().value("subject").toString(), QString("Trabajo en feature"));
+
+        spy.clear();
+        backend.checkoutBranch("main");
+        QTRY_VERIFY(sawOperation(spy, "checkout", true));
+        QTRY_COMPARE(backend.branch(), QString("main"));
+        QTRY_COMPARE(backend.commits().size(), 1);
+        QTRY_COMPARE(backend.currentFile(), QString());
+        QVERIFY(!QFileInfo::exists(repo + "/feature.txt"));
+
+        // Creating a branch keeps the open file and any unsaved edits intact.
+        backend.openFile("README.md");
+        QTRY_COMPARE(backend.fileContent(), QString("# Demo\n"));
+        spy.clear();
+        backend.createBranch("otra");
+        QTRY_VERIFY(sawOperation(spy, "branch", true));
+        QTRY_COMPARE(backend.branch(), QString("otra"));
+        QCOMPARE(backend.currentFile(), QString("README.md"));
+
+        spy.clear();
+        backend.checkoutBranch("nope");
+        QTRY_VERIFY(sawOperation(spy, "checkout", false));
+        QVERIFY(backend.message().contains("Could not switch branch"));
+    }
+
+    void backendCommitsAndPushesTogetherAndFetches() {
+        QTemporaryDir dir, remoteDir, cloneDir;
+        runGit(remoteDir.path(), {"init", "--bare", "-b", "main"});
+        const QString repo = makeRepo(dir.path());
+        runGit(repo, {"remote", "add", "origin", remoteDir.path()});
+        runGit(repo, {"push", "-u", "origin", "main"});
+
+        Backend backend(repo);
+        QTRY_COMPARE(backend.upstream(), QString("origin/main"));
+        backend.openFile("README.md");
+        QVERIFY(backend.saveFile("# Demo\nJunto\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+
+        QSignalSpy spy(&backend, &Backend::operationFinished);
+        backend.commitAndPush("Commit y push");
+        QTRY_VERIFY(sawOperation(spy, "commit", true));
+        QTRY_VERIFY(sawOperation(spy, "push", true));
+        QTRY_COMPARE(backend.ahead(), 0);
+        QTRY_VERIFY(backend.changes().isEmpty());
+        QCOMPARE(gitOutput(remoteDir.path(), {"log", "-1", "--pretty=%s", "main"}), QString("Commit y push"));
+
+        // A second clone pushes a commit; fetch sees it and pull brings it in.
+        QVERIFY(runGit(cloneDir.path(), {"clone", remoteDir.path(), "."}));
+        QVERIFY(runGit(cloneDir.path(), {"config", "user.email", "otro@example.test"}));
+        QVERIFY(runGit(cloneDir.path(), {"config", "user.name", "Otro"}));
+        QVERIFY(write(cloneDir.path() + "/README.md", "# Demo\nDesde el clon\n"));
+        QVERIFY(runGit(cloneDir.path(), {"commit", "-am", "Cambio remoto"}));
+        QVERIFY(runGit(cloneDir.path(), {"push"}));
+
+        spy.clear();
+        backend.fetch();
+        QTRY_VERIFY(sawOperation(spy, "fetch", true));
+        QTRY_COMPARE(backend.behind(), 1);
+        spy.clear();
+        backend.pull();
+        QTRY_VERIFY(sawOperation(spy, "pull", true));
+        QTRY_COMPARE(backend.behind(), 0);
+        QTRY_VERIFY(backend.fileContent().contains("Desde el clon"));
+    }
+
+    void backendRunsScriptsAndShowsOutput() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(QDir(repo).mkpath("scripts"));
+        QVERIFY(write(repo + "/scripts/hola.py",
+                      "import sys\nprint('hola desde script')\nprint('aviso', file=sys.stderr)\n"));
+        QVERIFY(write(repo + "/scripts/falla.sh", "#!/bin/bash\necho fallo\nexit 3\n"));
+        QVERIFY(write(repo + "/scripts/lento.sh", "#!/bin/bash\necho empieza\nsleep 5\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Scripts"}));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.scripts().contains("scripts/hola.py"));
+        QTRY_VERIFY(backend.scripts().contains("scripts/falla.sh"));
+        QTRY_VERIFY(backend.scripts().contains("scripts/lento.sh"));
+        QSignalSpy spy(&backend, &Backend::scriptFinished);
+
+        backend.runScript("scripts/hola.py");
+        QTRY_VERIFY(spy.count() >= 1);
+        QCOMPARE(spy.last().at(0).toBool(), true);
+        QVERIFY(backend.output().contains("hola desde script"));
+        QVERIFY(backend.output().contains("aviso"));
+        QVERIFY(!backend.scriptRunning());
+        QVERIFY(backend.message().contains("Script finished"));
+        backend.clearOutput();
+        QCOMPARE(backend.output(), QString());
+
+        spy.clear();
+        backend.runScript("scripts/falla.sh");
+        QTRY_VERIFY(spy.count() >= 1);
+        QCOMPARE(spy.last().at(0).toBool(), false);
+        QVERIFY(backend.output().contains("fallo"));
+        QVERIFY(backend.message().contains("Script failed"));
+        backend.clearOutput();
+
+        spy.clear();
+        backend.runScript("scripts/lento.sh");
+        QTRY_VERIFY(backend.scriptRunning());
+        QTRY_VERIFY(backend.output().contains("empieza"));
+        backend.stopScript();
+        QTRY_VERIFY(spy.count() >= 1);
+        QVERIFY(!backend.scriptRunning());
+        QVERIFY(backend.message().contains("Script stopped"));
+
+        backend.runScript("scripts/nope.py");
+        QVERIFY(backend.message().contains("Script not found"));
+        QVERIFY(!backend.scriptRunning());
+    }
+
+    void backendEditsAvisos() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(QDir(repo).mkpath("avisos"));
+        const QString oldText = "### [01/01/2026 09:00] Viejo\n\nHola\n";
+        QVERIFY(write(repo + "/avisos/avisos.txt", oldText.toUtf8()));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("avisos/avisos.txt"));
+        QCOMPARE(backend.readAvisos(), oldText);
+        backend.openFile("avisos/avisos.txt");
+        QCOMPARE(backend.fileContent(), oldText);
+
+        const QString newText = "### [27/12/2026 10:00] Nuevo\n\nCuerpo\n";
+        QVERIFY(backend.saveAvisos(newText));
+        QCOMPARE(backend.readAvisos(), newText);
+        QTRY_COMPARE(backend.fileContent(), newText);
+        QTRY_VERIFY(backend.changedPaths().contains("avisos/avisos.txt"));
+        QVERIFY(backend.message().contains("Saved avisos/avisos.txt"));
+    }
+
+    void backendRemembersRecentFilesAndSwitchesRepository() {
+        QTemporaryDir dir, otherDir;
+        const QString repo = makeRepo(dir.path());
+        const QString other = makeRepo(otherDir.path());
+        // Renaming one recent file must not touch a different path that happens
+        // to contain the old name as a substring.
+        QVERIFY(QDir(repo).mkpath("sub/extra"));
+        QVERIFY(write(repo + "/sub/extra/code.txt", "otro\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Extra"}));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("sub/extra/code.txt"));
+        backend.openFile("README.md");
+        backend.openFile("sub/code.txt");
+        QCOMPARE(backend.recentFiles(), QStringList({"sub/code.txt", "README.md"}));
+        QCOMPARE(backend.defaultFileToOpen(), QString("sub/code.txt"));
+        QVERIFY(backend.renameFile("sub/code.txt", "sub/renombrado.txt"));
+        QCOMPARE(backend.currentFile(), QString("sub/renombrado.txt"));
+        QCOMPARE(backend.recentFiles(), QStringList({"sub/renombrado.txt", "README.md"}));
+        QTRY_COMPARE(backend.defaultFileToOpen(), QString("sub/renombrado.txt"));
+
+        QVERIFY(backend.setRepoPath(other));
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        QCOMPARE(backend.repoPath(), other);
+        QCOMPARE(backend.repoName(), QFileInfo(other).fileName());
+        QVERIFY(backend.recentFiles().isEmpty());
+        QVERIFY(!backend.setRepoPath(dir.path() + "/no-existe"));
+        QVERIFY(backend.message().contains("Not a git repository"));
+    }
+
+    void backendPersistsRepositoryFontAndUi() {
+        QTemporaryDir config, repoDir, otherDir;
+        const QString repo = makeRepo(repoDir.path());
+        const QString other = makeRepo(otherDir.path());
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        configGuard.set(config.path().toUtf8());
+        repoGuard.set(repo.toUtf8());
+
+        {
+            Backend backend;
+            QTRY_VERIFY(backend.files().contains("README.md"));
+            QCOMPARE(backend.repoPath(), repo);
+            backend.setEditorFontDelta(3);
+            backend.setEditorFontDelta(100);
+            QCOMPARE(backend.editorFontDelta(), 20);
+            backend.setEditorFontDelta(3);
+            backend.saveUi({{"windowWidth", 1000}, {"windowHeight", 700},
+                            {"windowX", 10}, {"windowY", 20},
+                            {"sidebarWidth", 310}, {"changesHeight", 190}});
+            QVERIFY(backend.setRepoPath(other));
+            QTRY_VERIFY(backend.files().contains("README.md"));
+            QVERIFY(backend.recentFiles().isEmpty());
+        }
+        repoGuard.unset();
+        {
+            Backend backend;
+            QTRY_VERIFY(backend.files().contains("README.md"));
+            QCOMPARE(backend.repoPath(), other);
+            QCOMPARE(backend.editorFontDelta(), 3);
+            const QVariantMap ui = backend.savedUi();
+            QCOMPARE(ui.value("windowWidth").toInt(), 1000);
+            QCOMPARE(ui.value("windowHeight").toInt(), 700);
+            QCOMPARE(ui.value("windowX").toInt(), 10);
+            QCOMPARE(ui.value("windowY").toInt(), 20);
+            QCOMPARE(ui.value("sidebarWidth").toInt(), 310);
+            QCOMPARE(ui.value("changesHeight").toInt(), 190);
+        }
+    }
+
+    void backendKnowsLanguages() {
+        QTemporaryDir dir;
+        Backend backend(dir.path());
+        QCOMPARE(backend.languageFor("index.html"), QString("html"));
+        QCOMPARE(backend.languageFor("logo.SVG"), QString("xml"));
+        QCOMPARE(backend.languageFor("style.css"), QString("css"));
+        QCOMPARE(backend.languageFor("app.mjs"), QString("js"));
+        QCOMPARE(backend.languageFor("data.json"), QString("json"));
+        QCOMPARE(backend.languageFor("scripts/x.py"), QString("python"));
+        QCOMPARE(backend.languageFor("scripts/x.sh"), QString("shell"));
+        QCOMPARE(backend.languageFor("README.md"), QString("markdown"));
+        QCOMPARE(backend.languageFor("cambio.diff"), QString("diff"));
+        QCOMPARE(backend.languageFor("notas.txt"), QString("text"));
+    }
+
+    void highlighterColorsCode() {
+        QTextDocument document;
+        Highlighter highlighter;
+        highlighter.setDocument(&document);
+        highlighter.setLanguage("python");
+        highlighter.setColors({{"keyword", QColor("#112233")},
+                               {"comment", QColor("#445566")},
+                               {"string", QColor("#778899")}});
+        document.setPlainText("def hola():\n    return \"texto\"  # nota\n");
+        highlighter.rehighlight();
+
+        // QSyntaxHighlighter applies formats to the block layout, as extra
+        // formats on top of the document's own.
+        auto colorOf = [](const QTextBlock &block, const QString &fragmentText) {
+            const QTextLayout *layout = block.layout();
+            if (!layout)
+                return QColor();
+            const int at = block.text().indexOf(fragmentText);
+            if (at < 0)
+                return QColor();
+            for (const QTextLayout::FormatRange &range : layout->formats()) {
+                if (range.start <= at && range.start + range.length >= at + fragmentText.length()
+                    && range.format.hasProperty(QTextFormat::ForegroundBrush))
+                    return range.format.foreground().color();
+            }
+            return QColor();
+        };
+        QCOMPARE(colorOf(document.firstBlock(), "def"), QColor("#112233"));
+        const QTextBlock second = document.firstBlock().next();
+        QCOMPARE(colorOf(second, "return"), QColor("#112233"));
+        QCOMPARE(colorOf(second, "texto"), QColor("#778899"));
+        QCOMPARE(colorOf(second, "# nota"), QColor("#445566"));
     }
 
     void themeFallsBack() {
@@ -572,6 +967,452 @@ private slots:
         QTRY_COMPARE(backend.currentFile(), QString("sub/code.txt"));
         QTRY_COMPARE(editor->property("text").toString(), QString("hola\n"));
         QTRY_VERIFY(!window->property("dirty").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowFindsFiltersAndManagesFiles() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+        auto *lineNumbers = item(window->contentItem(), "lineNumbers");
+        QVERIFY(lineNumbers);
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QTRY_VERIFY(lineNumbers->property("text").toString().startsWith("1\n2"));
+
+        // The tree starts with the folder collapsed; opening it shows its files.
+        auto hasRow = [&](const QString &path) {
+            const QVariantList rows = window->property("fileRows").toList();
+            for (const QVariant &row : rows)
+                if (row.toMap().value("path").toString() == path)
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY(hasRow("README.md"));
+        QVERIFY(hasRow("sub"));
+        QVERIFY(!hasRow("sub/code.txt"));
+        QVERIFY(QMetaObject::invokeMethod(window, "toggleFolder", Q_ARG(QVariant, QString("sub"))));
+        QTRY_VERIFY(hasRow("sub/code.txt"));
+
+        // The search field filters the file list.
+        auto *search = item(window->contentItem(), "fileSearchField");
+        QVERIFY(search);
+        search->setProperty("text", "code");
+        QTRY_VERIFY(hasRow("sub/code.txt"));
+        QVERIFY(!hasRow("README.md"));
+        search->setProperty("text", "");
+        QTRY_VERIFY(hasRow("README.md"));
+
+        // Ctrl+F opens the find bar, typing selects the match, Escape closes it.
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("findVisible").toBool());
+        auto *findField = item(window->contentItem(), "findField");
+        QVERIFY(findField);
+        findField->setProperty("text", "Demo");
+        QTRY_COMPARE(editor->property("selectedText").toString(), QString("Demo"));
+        auto *findCount = item(window->contentItem(), "findCount");
+        QVERIFY(findCount);
+        QTRY_COMPARE(findCount->property("text").toString(), QString("1 / 1"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("findVisible").toBool());
+
+        // The new-file dialog creates the file and opens it.
+        QVERIFY(QMetaObject::invokeMethod(window, "openNewFileDialog"));
+        auto *fileDialog = window->findChild<QObject *>("fileDialog");
+        QVERIFY(fileDialog);
+        QTRY_VERIFY(fileDialog->property("opened").toBool());
+        auto *pathField = fileDialog->findChild<QObject *>("fileDialogField");
+        QVERIFY(pathField);
+        pathField->setProperty("text", "nuevo.txt");
+        QVERIFY(QMetaObject::invokeMethod(window, "confirmFileDialog"));
+        QTRY_VERIFY(QFileInfo::exists(repo + "/nuevo.txt"));
+        QTRY_VERIFY(!fileDialog->property("visible").toBool());
+        QTRY_COMPARE(backend.currentFile(), QString("nuevo.txt"));
+
+        // Rename it, then delete it, through their confirmation dialogs.
+        QVERIFY(QMetaObject::invokeMethod(window, "openRenameDialog", Q_ARG(QVariant, QString("nuevo.txt"))));
+        QTRY_VERIFY(fileDialog->property("opened").toBool());
+        pathField->setProperty("text", "renombrado.txt");
+        QVERIFY(QMetaObject::invokeMethod(window, "confirmFileDialog"));
+        QTRY_VERIFY(QFileInfo::exists(repo + "/renombrado.txt"));
+        QTRY_COMPARE(backend.currentFile(), QString("renombrado.txt"));
+        QVERIFY(QMetaObject::invokeMethod(window, "askDelete", Q_ARG(QVariant, QString("renombrado.txt"))));
+        auto *deleteDialog = window->findChild<QObject *>("deleteDialog");
+        QVERIFY(deleteDialog);
+        QTRY_VERIFY(deleteDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "confirmDelete"));
+        QTRY_VERIFY(!QFileInfo::exists(repo + "/renombrado.txt"));
+        QTRY_VERIFY(!deleteDialog->property("visible").toBool());
+
+        // Font size shortcuts adjust the editor font.
+        const int before = editor->property("font").value<QFont>().pixelSize();
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_COMPARE(editor->property("font").value<QFont>().pixelSize(), before + 1);
+        QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+        QTRY_COMPARE(editor->property("font").value<QFont>().pixelSize(), before);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowHandlesChangesHistoryScriptsAvisosAndSettings() {
+        QTemporaryDir dir, otherDir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(QDir(repo).mkpath("scripts"));
+        QVERIFY(write(repo + "/scripts/generar-entregas.py", "print('sitio actualizado')\n"));
+        QVERIFY(QDir(repo).mkpath("avisos"));
+        const QString oldAvisos = "### [01/01/2026 09:00] Viejo\n\nHola\n";
+        QVERIFY(write(repo + "/avisos/avisos.txt", oldAvisos.toUtf8()));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Scripts y avisos"}));
+        const QString other = makeRepo(otherDir.path());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+
+        // The editor got its syntax highlighter for the open file's language.
+        bool highlighterFound = false;
+        for (QObject *object : window->findChildren<QObject *>()) {
+            if (QString::fromLatin1(object->metaObject()->className()).contains("Highlighter")
+                && object->property("language").toString() == "markdown")
+                highlighterFound = true;
+        }
+        QVERIFY(highlighterFound);
+
+        // Renaming the open file keeps unsaved edits in the editor.
+        editor->setProperty("text", "# Demo\nSin guardar\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "openRenameDialog", Q_ARG(QVariant, QString("README.md"))));
+        auto *fileDialog = window->findChild<QObject *>("fileDialog");
+        QVERIFY(fileDialog);
+        QTRY_VERIFY(fileDialog->property("opened").toBool());
+        auto *fileField = fileDialog->findChild<QObject *>("fileDialogField");
+        QVERIFY(fileField);
+        fileField->setProperty("text", "GUIA.md");
+        QVERIFY(QMetaObject::invokeMethod(window, "confirmFileDialog"));
+        QTRY_COMPARE(backend.currentFile(), QString("GUIA.md"));
+        QTRY_VERIFY(!fileDialog->property("visible").toBool());
+        QTRY_VERIFY(QFileInfo::exists(repo + "/GUIA.md"));
+        QVERIFY(!QFileInfo::exists(repo + "/README.md"));
+        QCOMPARE(editor->property("text").toString(), QString("# Demo\nSin guardar\n"));
+        QVERIFY(window->property("dirty").toBool());
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(backend.changedPaths().contains("GUIA.md"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+
+        // Rename it back, show its diff in the Changes tab and discard it.
+        QVERIFY(QMetaObject::invokeMethod(window, "openRenameDialog", Q_ARG(QVariant, QString("GUIA.md"))));
+        QTRY_VERIFY(fileDialog->property("opened").toBool());
+        fileField->setProperty("text", "README.md");
+        QVERIFY(QMetaObject::invokeMethod(window, "confirmFileDialog"));
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        QTRY_VERIFY(!fileDialog->property("visible").toBool());
+        QTRY_VERIFY(QFileInfo::exists(repo + "/README.md"));
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        QTRY_VERIFY(!backend.changedPaths().contains("GUIA.md"));
+        auto *changesLabel = item(window->contentItem(), "changesLabel");
+        QVERIFY(changesLabel);
+        QTRY_COMPARE(changesLabel->property("text").toString(), QString("1 changed file"));
+        backend.showDiff("README.md");
+        auto *diffArea = item(window->contentItem(), "diffArea");
+        QVERIFY(diffArea);
+        QTRY_VERIFY(diffArea->property("text").toString().contains("Sin guardar"));
+        QQuickItem *discardRowButton = nullptr;
+        QTRY_VERIFY((discardRowButton = item(window->contentItem(), "discardFileButton")) != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(discardRowButton, "clicked"));
+        auto *confirmDiscard = window->findChild<QObject *>("confirmDiscardDialog");
+        QVERIFY(confirmDiscard);
+        QTRY_VERIFY(confirmDiscard->property("opened").toBool());
+        QCOMPARE(window->property("discardTarget").toString(), QString("README.md"));
+        auto *confirmDiscardButton = confirmDiscard->findChild<QObject *>("confirmDiscardButton");
+        QVERIFY(confirmDiscardButton);
+        QVERIFY(QMetaObject::invokeMethod(confirmDiscardButton, "clicked"));
+        QTRY_VERIFY(backend.changedPaths().isEmpty());
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+        QTRY_VERIFY(!confirmDiscard->property("visible").toBool());
+
+        // Commit from the Changes tab, then see the commit in History.
+        editor->setProperty("text", "# Demo\n\nCambio confirmado\n");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        auto *commitField = item(window->contentItem(), "commitField");
+        auto *commitButton = item(window->contentItem(), "commitButton");
+        QVERIFY(commitField && commitButton);
+        commitField->setProperty("text", "Cambio confirmado");
+        QTRY_VERIFY(commitButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(commitButton, "clicked"));
+        QTRY_VERIFY(backend.changes().isEmpty());
+        QTRY_COMPARE(backend.commits().value(0).toMap().value("subject").toString(), QString("Cambio confirmado"));
+        QTRY_COMPARE(commitField->property("text").toString(), QString());
+
+        window->setProperty("dockTab", 1);
+        auto *historyList = item(window->contentItem(), "historyList");
+        auto *fetchButton = item(window->contentItem(), "fetchButton");
+        QVERIFY(historyList && fetchButton);
+        QTRY_VERIFY(historyList->property("count").toInt() >= 2);
+
+        // Creating a branch from the Branches dialog keeps the open file.
+        auto *branchButton = item(window->contentItem(), "branchButton");
+        QVERIFY(branchButton);
+        QVERIFY(QMetaObject::invokeMethod(branchButton, "clicked"));
+        auto *branchDialog = window->findChild<QObject *>("branchDialog");
+        QVERIFY(branchDialog);
+        QTRY_VERIFY(branchDialog->property("opened").toBool());
+        auto *newBranchField = branchDialog->findChild<QObject *>("newBranchField");
+        auto *createBranchButton = branchDialog->findChild<QObject *>("createBranchButton");
+        QVERIFY(newBranchField && createBranchButton);
+        newBranchField->setProperty("text", "experimento");
+        QTRY_VERIFY(createBranchButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(createBranchButton, "clicked"));
+        QTRY_COMPARE(backend.branch(), QString("experimento"));
+        QTRY_VERIFY(!branchDialog->property("visible").toBool());
+        QCOMPARE(backend.currentFile(), QString("README.md"));
+
+        // Running a script with unsaved edits asks first; Save and continue
+        // saves the file and runs the script, showing its output.
+        window->setProperty("dockTab", 2);
+        QQuickItem *scriptButton = nullptr;
+        QTRY_VERIFY((scriptButton = item(window->contentItem(), "scriptButton")) != nullptr);
+        QCOMPARE(scriptButton->property("text").toString(), QString("generar-entregas.py"));
+        editor->setProperty("text", "# Demo\n\nCambio confirmado\nSin guardar\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(scriptButton, "clicked"));
+        auto *discard = window->findChild<QObject *>("discardDialog");
+        QVERIFY(discard);
+        QTRY_VERIFY(discard->property("opened").toBool());
+        QCOMPARE(window->property("pendingAction").toString(), QString("script"));
+        auto *saveContinue = discard->findChild<QObject *>("discardSaveButton");
+        QVERIFY(saveContinue);
+        QVERIFY(QMetaObject::invokeMethod(saveContinue, "clicked"));
+        QTRY_VERIFY(backend.output().contains("sitio actualizado"));
+        QTRY_VERIFY(!backend.scriptRunning());
+        QTRY_VERIFY(!window->property("dirty").toBool());
+        QTRY_VERIFY(!discard->property("visible").toBool());
+        auto *outputArea = item(window->contentItem(), "outputArea");
+        QVERIFY(outputArea);
+        QTRY_VERIFY(outputArea->property("text").toString().contains("sitio actualizado"));
+
+        // The Avisos dialog edits avisos.txt, inserts a dated header and can
+        // regenerate the site with the repository's script.
+        auto *avisosButton = item(window->contentItem(), "avisosButton");
+        QVERIFY(avisosButton);
+        QTRY_VERIFY(avisosButton->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(avisosButton, "clicked"));
+        auto *avisosDialog = window->findChild<QObject *>("avisosDialog");
+        QVERIFY(avisosDialog);
+        QTRY_VERIFY(avisosDialog->property("opened").toBool());
+        auto *avisosArea = avisosDialog->findChild<QObject *>("avisosArea");
+        auto *insertHeader = avisosDialog->findChild<QObject *>("insertAvisoHeaderButton");
+        QVERIFY(avisosArea && insertHeader);
+        QCOMPARE(avisosArea->property("text").toString(), oldAvisos);
+        QVERIFY(QMetaObject::invokeMethod(insertHeader, "clicked"));
+        QVERIFY(avisosArea->property("text").toString().startsWith("### ["));
+        QVERIFY(avisosArea->property("text").toString().contains(oldAvisos));
+        const QString newAvisos = "### [27/12/2026 10:00] Nuevo\n\nCuerpo\n";
+        avisosArea->setProperty("text", newAvisos);
+        auto *saveGenerate = avisosDialog->findChild<QObject *>("saveAndGenerateAvisosButton");
+        QVERIFY(saveGenerate);
+        QTRY_VERIFY(saveGenerate->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(saveGenerate, "clicked"));
+        QTRY_VERIFY(!avisosDialog->property("visible").toBool());
+        QTRY_COMPARE(backend.readAvisos(), newAvisos);
+        QTRY_VERIFY(backend.output().contains("sitio actualizado"));
+        QTRY_VERIFY(!backend.scriptRunning());
+
+        // Settings adjusts the editor font and guards a repository switch
+        // while there are unsaved edits.
+        auto *settingsButton = item(window->contentItem(), "settingsButton");
+        QVERIFY(settingsButton);
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        auto *settingsDialog = window->findChild<QObject *>("settingsDialog");
+        QVERIFY(settingsDialog);
+        QTRY_VERIFY(settingsDialog->property("opened").toBool());
+        auto *fontBigger = settingsDialog->findChild<QObject *>("fontBiggerButton");
+        auto *fontSmaller = settingsDialog->findChild<QObject *>("fontSmallerButton");
+        auto *repoField = settingsDialog->findChild<QObject *>("settingsRepoField");
+        auto *applyButton = settingsDialog->findChild<QObject *>("settingsApplyButton");
+        QVERIFY(fontBigger && fontSmaller && repoField && applyButton);
+        QCOMPARE(repoField->property("text").toString(), repo);
+        const int fontSize = editor->property("font").value<QFont>().pixelSize();
+        QVERIFY(QMetaObject::invokeMethod(fontBigger, "clicked"));
+        QTRY_COMPARE(editor->property("font").value<QFont>().pixelSize(), fontSize + 1);
+        QCOMPARE(backend.editorFontDelta(), 1);
+        QVERIFY(QMetaObject::invokeMethod(fontSmaller, "clicked"));
+        QTRY_COMPARE(editor->property("font").value<QFont>().pixelSize(), fontSize);
+        QCOMPARE(backend.editorFontDelta(), 0);
+
+        repoField->setProperty("text", dir.path() + "/no-existe");
+        QVERIFY(QMetaObject::invokeMethod(applyButton, "clicked"));
+        QTRY_VERIFY(window->property("settingsError").toString().contains("Not a git repository"));
+        QVERIFY(settingsDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
+        QTRY_VERIFY(!settingsDialog->property("visible").toBool());
+
+        editor->setProperty("text", editor->property("text").toString() + "Sin guardar al cambiar\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(settingsButton, "clicked"));
+        QTRY_VERIFY(settingsDialog->property("opened").toBool());
+        QTRY_COMPARE(repoField->property("text").toString(), repo);
+        repoField->setProperty("text", other);
+        QVERIFY(QMetaObject::invokeMethod(applyButton, "clicked"));
+        QTRY_VERIFY(discard->property("opened").toBool());
+        QCOMPARE(window->property("pendingAction").toString(), QString("repo"));
+        auto *discardContinue = discard->findChild<QObject *>("discardConfirmButton");
+        QVERIFY(discardContinue);
+        QVERIFY(QMetaObject::invokeMethod(discardContinue, "clicked"));
+        QTRY_COMPARE(backend.repoPath(), other);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+        QTRY_VERIFY(!avisosButton->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowFindsAllMatchesAndUndoesEdits() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+
+        // Inserting text records undo history; the toolbar buttons undo and redo.
+        const int end = editor->property("text").toString().length();
+        QVERIFY(QMetaObject::invokeMethod(editor, "insert", Q_ARG(int, end),
+                                          Q_ARG(QString, "Demo Demo\n")));
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\nDemo Demo\n"));
+        QTRY_VERIFY(editor->property("canUndo").toBool());
+        auto *undoButton = item(window->contentItem(), "undoButton");
+        auto *redoButton = item(window->contentItem(), "redoButton");
+        QVERIFY(undoButton && redoButton);
+        QTRY_VERIFY(undoButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(undoButton, "clicked"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QTRY_VERIFY(redoButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(redoButton, "clicked"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\nDemo Demo\n"));
+        auto *lineNumbers = item(window->contentItem(), "lineNumbers");
+        QVERIFY(lineNumbers);
+        QTRY_VERIFY(lineNumbers->property("text").toString().startsWith("1\n2\n"));
+
+        // Find counts every match, steps through them and honours Match case.
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("findVisible").toBool());
+        auto *findField = item(window->contentItem(), "findField");
+        auto *findCount = item(window->contentItem(), "findCount");
+        auto *findNextButton = item(window->contentItem(), "findNextButton");
+        auto *findPrevButton = item(window->contentItem(), "findPreviousButton");
+        auto *matchCase = item(window->contentItem(), "matchCaseBox");
+        QVERIFY(findField && findCount && findNextButton && findPrevButton && matchCase);
+        findField->setProperty("text", "Demo");
+        QTRY_COMPARE(findCount->property("text").toString(), QString("1 / 3"));
+        QCOMPARE(editor->property("selectedText").toString(), QString("Demo"));
+        QVERIFY(QMetaObject::invokeMethod(findNextButton, "clicked"));
+        QTRY_COMPARE(findCount->property("text").toString(), QString("2 / 3"));
+        QCOMPARE(editor->property("selectedText").toString(), QString("Demo"));
+        QVERIFY(QMetaObject::invokeMethod(findPrevButton, "clicked"));
+        QTRY_COMPARE(findCount->property("text").toString(), QString("1 / 3"));
+        matchCase->setProperty("checked", true);
+        findField->setProperty("text", "demo");
+        QTRY_COMPARE(findCount->property("text").toString(), QString("No matches"));
+        QVERIFY(!findNextButton->property("enabled").toBool());
+        findField->setProperty("text", "Demo");
+        QTRY_COMPARE(findCount->property("text").toString(), QString("3 / 3"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("findVisible").toBool());
+
+        // Tree and flat views rearrange the same file list.
+        auto hasRow = [&](const QString &path) {
+            const QVariantList rows = window->property("fileRows").toList();
+            for (const QVariant &row : rows)
+                if (row.toMap().value("path").toString() == path)
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY(hasRow("sub") && !hasRow("sub/code.txt"));
+        auto *viewButton = item(window->contentItem(), "viewButton");
+        QVERIFY(viewButton);
+        QVERIFY(QMetaObject::invokeMethod(viewButton, "clicked"));
+        QTRY_VERIFY(!window->property("treeMode").toBool());
+        QVERIFY(!hasRow("sub"));
+        QVERIFY(hasRow("sub/code.txt"));
+        QVERIFY(QMetaObject::invokeMethod(viewButton, "clicked"));
+        QTRY_VERIFY(window->property("treeMode").toBool());
+        QVERIFY(hasRow("sub") && !hasRow("sub/code.txt"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

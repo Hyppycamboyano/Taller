@@ -12,13 +12,14 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "qmltypes.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("taller");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
 
     // Matches the window to taller.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -27,6 +28,7 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("taller", QIcon(":/taller.svg")));
 
     QQuickStyle::setStyle("Material");
+    registerQmlTypes();
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.

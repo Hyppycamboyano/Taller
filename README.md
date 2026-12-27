@@ -1,38 +1,61 @@
 # Taller
 
 Panel de trabajo para preparar y publicar el repositorio `web-profesor` sin
-salir del escritorio: lista de archivos, visor/editor, estado y diff de git,
-botones para traer, confirmar y subir cambios, y un botón para abrir
-`opencode` en el repositorio.
+salir del escritorio: explorador y editor de archivos con resaltado de sintaxis,
+estado, diff, historial y ramas de git, ejecución de scripts, edición de avisos,
+terminal y botones para abrir `opencode`.
 
-![Taller con el repositorio de ejemplo abierto](docs/screenshot.png)
+![Taller con un repositorio de ejemplo abierto](docs/screenshot.png)
 
-La aplicación sigue en vivo el tema y el idioma de Omarchy, y no guarda ni
-muestra datos reales del alumnado: edita los archivos del repositorio local
-(por defecto `~/Projects/web-profesor`, o el que se indique con la variable
-`TALLER_REPO`). Los datos reales siguen viviendo solo en la Raspberry Pi.
+La aplicación sigue en vivo el tema, el idioma y el tamaño de texto de Omarchy,
+y no guarda ni muestra datos reales del alumnado: trabaja con los archivos del
+repositorio local (por defecto `~/Projects/web-profesor`, o el que se indique con
+la variable `TALLER_REPO` o en **Ajustes**). Los datos reales siguen viviendo
+solo en la Raspberry Pi.
 
 ## Uso
 
-- **Archivos**: haz clic en un archivo de la lista para abrirlo en el editor.
-  Los archivos con cambios aparecen resaltados en el color de acento.
-- **Editar y guardar**: escribe en el editor y pulsa `Ctrl+S` (o el botón
-  **Guardar**). El guardado es atómico y, si cambias de archivo con cambios
-  sin guardar, la app pregunta antes de descartarlos.
-- **Git**: el panel inferior muestra el estado de los cambios y el `git diff`.
-  Escribe un mensaje de commit y pulsa **Confirmar** para hacer `git add -A`
-  y `git commit`; **Traer** hace `git pull --ff-only` y **Subir** hace
-  `git push`.
-- **opencode**: el botón **Abrir opencode** (o `Ctrl+O`) abre una terminal en
-  el repositorio ejecutando `opencode` para trabajar con el agente.
+- **Archivos**: busca y filtra por nombre, alterna entre árbol de carpetas y
+  lista plana, y usa el menú contextual (o el menú **Archivo**) para crear,
+  renombrar, borrar, descartar cambios o recargar un archivo. **Recientes**
+  recuerda los últimos archivos abiertos.
+- **Editor**: resaltado de sintaxis, números de línea, deshacer/rehacer, buscar
+  dentro del archivo (`Ctrl+F`) y tamaño de letra ajustable. Guarda con `Ctrl+S`
+  de forma atómica; si cambias de archivo, de rama, de repositorio o ejecutas
+  algo con cambios sin guardar, la app pregunta antes de descartarlos.
+- **Cambios**: el panel inferior muestra los archivos modificados y su diff,
+  permite descartar cambios por archivo, escribir un mensaje y **Confirmar**,
+  **Confirmar y subir**, **Traer** (`--ff-only`) o **Subir**.
+- **Historial**: consulta los últimos commits, crea o cambia de rama y haz
+  `fetch` desde el diálogo de ramas.
+- **Salida**: ejecuta los scripts del repositorio (`scripts/*.py` con Python y
+  el resto con Bash), muestra su salida en directo y permite detenerlos.
+- **Avisos**: edita `avisos/avisos.txt`, inserta un encabezado con fecha y hora,
+  guarda y, si existe `scripts/generar-entregas.py`, actualiza el sitio.
+- **Previsualizar** (`F5`) abre el archivo actual en el navegador.
+- **Terminal** (`Ctrl+Shift+T`) abre una terminal en el repositorio.
+- **opencode**: **Abrir opencode** (`Ctrl+O`) lo lanza en el repositorio y
+  **Pedir a opencode** (`Ctrl+Shift+O`) lo abre con el archivo actual como
+  contexto.
+- **Ajustes**: cambia la ruta del repositorio y el tamaño de letra del editor.
+  El tamaño y la posición de la ventana y de los paneles se recuerdan entre
+  sesiones.
 
 ### Atajos
 
 | Tecla | Acción |
 | --- | --- |
 | `Ctrl+S` | Guardar el archivo actual |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Deshacer / rehacer |
+| `Ctrl+F` | Buscar dentro del archivo |
+| `Ctrl+N` | Crear un archivo |
 | `Ctrl+O` | Abrir opencode en el repositorio |
+| `Ctrl+Shift+O` | Abrir opencode con el archivo actual |
+| `Ctrl+Shift+T` | Abrir una terminal en el repositorio |
+| `F5` | Abrir el archivo actual en el navegador |
+| `Ctrl+=` / `Ctrl+-` | Aumentar / reducir la letra del editor |
 | `Ctrl+R` | Recargar el estado de git y la lista de archivos |
+| `Ctrl+,` | Abrir ajustes |
 | `Ctrl+Q` | Salir (pregunta si hay cambios sin guardar) |
 | `F1` o `Ctrl+?` | Mostrar u ocultar los atajos |
 
@@ -40,6 +63,7 @@ muestra datos reales del alumnado: edita los archivos del repositorio local
 
 - Qt 6: `qt6-base`, `qt6-declarative`
 - `git` y `opencode` en el `PATH`
+- `python3` y `bash` para los scripts del repositorio
 - Una terminal para lanzar opencode: `xdg-terminal-exec` (el lanzador de
   terminal de Omarchy) o `foot`
 
@@ -49,8 +73,7 @@ El panel también funciona sin Omarchy, con el tema oscuro y el acelerador
 ## Desarrollo
 
 `bin/build` compila `build/taller` con CMake y `bin/test` construye y ejecuta
-las pruebas sin pantalla. Para probar la app en el lanzador de Omarchy antes
-de empaquetarla:
+las pruebas sin pantalla. Para instalar la app en el lanzador de Omarchy:
 
 ```bash
 cmake --install build --prefix ~/.local

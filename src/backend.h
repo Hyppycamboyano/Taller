@@ -3,33 +3,53 @@
 #include <QFileSystemWatcher>
 #include <QObject>
 #include <QProcess>
+#include <QSettings>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
 
 #include <functional>
+#include <memory>
+
+class QEventLoopLocker;
 
 // The app's state and work: the repository's files, the open file, git status
-// and the asynchronous git/opencode actions. No GUI here so tests can drive it.
+// and history, scripts and the asynchronous git/opencode/terminal/script
+// actions. No GUI here so tests can drive it.
 class Backend : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString repoPath READ repoPath CONSTANT)
-    Q_PROPERTY(QString repoName READ repoName CONSTANT)
+    Q_PROPERTY(QString repoPath READ repoPath NOTIFY repoChanged)
+    Q_PROPERTY(QString repoName READ repoName NOTIFY repoChanged)
     Q_PROPERTY(QString branch READ branch NOTIFY stateChanged)
     Q_PROPERTY(QString upstream READ upstream NOTIFY stateChanged)
     Q_PROPERTY(int ahead READ ahead NOTIFY stateChanged)
     Q_PROPERTY(int behind READ behind NOTIFY stateChanged)
     Q_PROPERTY(QStringList files READ files NOTIFY filesChanged)
+    Q_PROPERTY(QStringList scripts READ scripts NOTIFY filesChanged)
     Q_PROPERTY(QStringList changes READ changes NOTIFY changesChanged)
     Q_PROPERTY(QStringList changedPaths READ changedPaths NOTIFY changesChanged)
+    Q_PROPERTY(QVariantList changeList READ changeList NOTIFY changesChanged)
+    Q_PROPERTY(QStringList branches READ branches NOTIFY branchesChanged)
+    Q_PROPERTY(QVariantList commits READ commits NOTIFY historyChanged)
     Q_PROPERTY(QString diffText READ diffText NOTIFY diffChanged)
+    Q_PROPERTY(QString diffPath READ diffPath NOTIFY diffChanged)
     Q_PROPERTY(QString currentFile READ currentFile NOTIFY currentFileChanged)
     Q_PROPERTY(QString fileContent READ fileContent NOTIFY fileContentChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
+    Q_PROPERTY(QString output READ output NOTIFY outputChanged)
+    Q_PROPERTY(QString runningScript READ runningScript NOTIFY scriptChanged)
+    Q_PROPERTY(bool scriptRunning READ scriptRunning NOTIFY scriptChanged)
+    Q_PROPERTY(QStringList recentFiles READ recentFiles NOTIFY recentFilesChanged)
+    Q_PROPERTY(int editorFontDelta READ editorFontDelta WRITE setEditorFontDelta NOTIFY editorFontChanged)
+    Q_PROPERTY(QVariantMap savedUi READ savedUi CONSTANT)
 
 public:
-    // Tests pass a temp repository; the app uses TALLER_REPO or ~/Projects/web-profesor.
+    // Tests pass a temp repository; the app uses TALLER_REPO, the saved path
+    // or ~/Projects/web-profesor, and remembers settings in ~/.config/taller.
     explicit Backend(const QString &repoPath = {}, QObject *parent = nullptr);
+    ~Backend() override;
 
     QString repoPath() const { return m_repoPath; }
     QString repoName() const { return m_repoName; }
@@ -38,21 +58,55 @@ public:
     int ahead() const { return m_ahead; }
     int behind() const { return m_behind; }
     QStringList files() const { return m_files; }
+    QStringList scripts() const { return m_scripts; }
     QStringList changes() const { return m_changes; }
     QStringList changedPaths() const { return m_changedPaths; }
+    QVariantList changeList() const { return m_changeList; }
+    QStringList branches() const { return m_branches; }
+    QVariantList commits() const { return m_commits; }
     QString diffText() const { return m_diffText; }
+    QString diffPath() const { return m_diffPath; }
     QString currentFile() const { return m_currentFile; }
     QString fileContent() const { return m_fileContent; }
     bool busy() const { return m_busyCount > 0; }
-    QString message() const { return m_message; }
+    QString message() const;
+    QString output() const { return m_output; }
+    QString runningScript() const { return m_runningScript; }
+    bool scriptRunning() const { return m_scriptProcess != nullptr; }
+    QStringList recentFiles() const { return m_recentFiles; }
+    int editorFontDelta() const { return m_editorFontDelta; }
+    QVariantMap savedUi() const;
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void openFile(const QString &path);
+    Q_INVOKABLE void reloadCurrent();
     Q_INVOKABLE bool saveFile(const QString &text);
+    Q_INVOKABLE bool createFile(const QString &path);
+    Q_INVOKABLE bool renameFile(const QString &oldPath, const QString &newPath);
+    Q_INVOKABLE bool deleteFile(const QString &path);
+    Q_INVOKABLE bool discardFile(const QString &path);
+    Q_INVOKABLE void showDiff(const QString &path);
     Q_INVOKABLE void commit(const QString &message);
+    Q_INVOKABLE void commitAndPush(const QString &message);
     Q_INVOKABLE void push();
     Q_INVOKABLE void pull();
+    Q_INVOKABLE void fetch();
+    Q_INVOKABLE void checkoutBranch(const QString &name);
+    Q_INVOKABLE void createBranch(const QString &name);
     Q_INVOKABLE void openAgent();
+    Q_INVOKABLE void openAgentWithFile();
+    Q_INVOKABLE void openTerminal();
+    Q_INVOKABLE QString readAvisos() const;
+    Q_INVOKABLE bool saveAvisos(const QString &text);
+    Q_INVOKABLE bool openInBrowser(const QString &path);
+    Q_INVOKABLE void runScript(const QString &path);
+    Q_INVOKABLE void stopScript();
+    Q_INVOKABLE void clearOutput();
+    Q_INVOKABLE bool setRepoPath(const QString &path);
+    Q_INVOKABLE void saveUi(const QVariantMap &state);
+    Q_INVOKABLE QString languageFor(const QString &path) const;
+    Q_INVOKABLE void setEditorFontDelta(int delta);
+    Q_INVOKABLE QString defaultFileToOpen() const;
 
 signals:
     void stateChanged();
@@ -63,16 +117,34 @@ signals:
     void fileContentChanged();
     void busyChanged();
     void messageChanged();
+    void repoChanged();
+    void branchesChanged();
+    void historyChanged();
+    void outputChanged();
+    void scriptChanged();
+    void scriptFinished(bool ok);
+    void recentFilesChanged();
+    void editorFontChanged();
     void operationFinished(const QString &operation, bool ok);
 
 private:
     using GitDone = std::function<void(int exitCode, const QByteArray &out, const QString &err)>;
     void runGit(const QStringList &args, GitDone done);
+    void runDiffFor(const QString &path, const std::function<void(const QString &)> &done);
+    void refreshDiff();
     void parseStatus(const QString &text);
     void watchRepo();
     bool validRepo() const;
-    void setMessage(const QString &message);
-    void setDiffText(const QString &text);
+    bool validRelativePath(const QString &path, QString *clean = nullptr) const;
+    void updateDerivedFiles();
+    void rememberFile(const QString &path);
+    void persistRecent();
+    void loadRepoPrefs();
+    void commitInternal(const QString &message, bool pushAfter);
+    void openAgentWithPrompt(const QString &prompt);
+    void finishScript(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error = {});
+    void setMessage(const QString &source, const QStringList &args = {});
+    void setDiff(const QString &path, const QString &text);
 
     QString m_repoPath;
     QString m_repoName;
@@ -81,13 +153,32 @@ private:
     int m_ahead = 0;
     int m_behind = 0;
     QStringList m_files;
+    QStringList m_scripts;
     QStringList m_changes;
     QStringList m_changedPaths;
+    QVariantList m_changeList;
+    QStringList m_untrackedPaths;
+    QStringList m_branches;
+    QVariantList m_commits;
     QString m_diffText;
+    QString m_diffPath;
     QString m_currentFile;
     QString m_fileContent;
-    QString m_message;
+    QString m_messageSource;
+    QStringList m_messageArgs;
     int m_busyCount = 0;
+    int m_generation = 0;
+
+    QProcess *m_scriptProcess = nullptr;
+    QString m_runningScript;
+    QString m_output;
+    bool m_scriptStopped = false;
+
+    QStringList m_recentFiles;
+    QString m_lastFile;
+    int m_editorFontDelta = 0;
+
+    std::unique_ptr<QSettings> m_settings;
 
     QFileSystemWatcher m_watcher;
     QTimer m_watchTimer;
