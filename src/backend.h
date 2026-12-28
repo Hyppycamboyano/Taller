@@ -13,15 +13,17 @@
 #include <memory>
 
 class QEventLoopLocker;
+class QNetworkAccessManager;
 class QTemporaryDir;
 
 // The app's state and work: the repository's files, the open file, git status
-// and history, scripts and the asynchronous git/opencode/terminal/script
-// actions. No GUI here so tests can drive it.
+// and history, GitHub repositories, scripts and the asynchronous
+// git/opencode/terminal/script actions. No GUI here so tests can drive it.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString repoPath READ repoPath NOTIFY repoChanged)
     Q_PROPERTY(QString repoName READ repoName NOTIFY repoChanged)
+    Q_PROPERTY(bool repoValid READ repoValid NOTIFY repoChanged)
     Q_PROPERTY(QString branch READ branch NOTIFY stateChanged)
     Q_PROPERTY(QString upstream READ upstream NOTIFY stateChanged)
     Q_PROPERTY(int ahead READ ahead NOTIFY stateChanged)
@@ -71,15 +73,25 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList recentFiles READ recentFiles NOTIFY recentFilesChanged)
     Q_PROPERTY(int editorFontDelta READ editorFontDelta WRITE setEditorFontDelta NOTIFY editorFontChanged)
     Q_PROPERTY(QVariantMap savedUi READ savedUi CONSTANT)
+    Q_PROPERTY(QString githubUser READ githubUser NOTIFY githubChanged)
+    Q_PROPERTY(QString projectsDir READ projectsDir NOTIFY githubChanged)
+    Q_PROPERTY(bool githubTokenSaved READ githubTokenSaved NOTIFY githubChanged)
+    Q_PROPERTY(QVariantList githubRepos READ githubRepos NOTIFY githubChanged)
+    Q_PROPERTY(bool githubLoading READ githubLoading NOTIFY githubChanged)
+    Q_PROPERTY(QString githubError READ githubError NOTIFY githubChanged)
+    Q_PROPERTY(bool cloning READ cloning NOTIFY cloneChanged)
+    Q_PROPERTY(QString cloningRepo READ cloningRepo NOTIFY cloneChanged)
 
 public:
-    // Tests pass a temp repository; the app uses TALLER_REPO, the saved path
-    // or ~/Projects/web-profesor, and remembers settings in ~/.config/taller.
+    // Tests pass a temp repository; the app uses TALLER_REPO or the saved path,
+    // starts without a repository otherwise, and remembers settings in
+    // ~/.config/taller.
     explicit Backend(const QString &repoPath = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QString repoPath() const { return m_repoPath; }
     QString repoName() const { return m_repoName; }
+    bool repoValid() const { return m_repoValid; }
     QString branch() const { return m_branch; }
     QString upstream() const { return m_upstream; }
     int ahead() const { return m_ahead; }
@@ -129,6 +141,14 @@ public:
     QStringList recentFiles() const { return m_recentFiles; }
     int editorFontDelta() const { return m_editorFontDelta; }
     QVariantMap savedUi() const;
+    QString githubUser() const { return m_githubUser; }
+    QString projectsDir() const { return m_projectsDir; }
+    bool githubTokenSaved() const { return !m_githubToken.isEmpty(); }
+    QVariantList githubRepos() const { return m_githubRepos; }
+    bool githubLoading() const { return m_githubLoading; }
+    QString githubError() const;
+    bool cloning() const { return m_cloneProcess != nullptr; }
+    QString cloningRepo() const { return m_cloningRepo; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void openFile(const QString &path);
@@ -174,8 +194,11 @@ public:
     Q_INVOKABLE void openAgent();
     Q_INVOKABLE void openAgentWithFile();
     Q_INVOKABLE void openTerminal();
-    Q_INVOKABLE QString readAvisos() const;
-    Q_INVOKABLE bool saveAvisos(const QString &text);
+    Q_INVOKABLE bool saveGithubSettings(const QString &user, const QString &token, const QString &projectsDir);
+    Q_INVOKABLE void clearGithubToken();
+    Q_INVOKABLE void fetchGithubRepos();
+    Q_INVOKABLE void refreshGithubLocalState();
+    Q_INVOKABLE void cloneRepository(const QString &fullName);
     Q_INVOKABLE bool openInBrowser(const QString &path);
     Q_INVOKABLE void runScript(const QString &path);
     Q_INVOKABLE void stopScript();
@@ -211,6 +234,9 @@ signals:
     void scriptFinished(bool ok);
     void recentFilesChanged();
     void editorFontChanged();
+    void githubChanged();
+    void cloneChanged();
+    void cloneFinished(const QString &fullName, const QString &path, bool ok, const QString &error);
     void operationFinished(const QString &operation, bool ok);
 
 private:
@@ -229,6 +255,10 @@ private:
     void commitInternal(const QString &message, bool pushAfter);
     void openAgentWithPrompt(const QString &prompt);
     void finishScript(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error = {});
+    void finishClone(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error = {});
+    QNetworkAccessManager *network();
+    void requestGithubPage(int generation, const QString &endpoint, int page, const QVariantList &accumulated);
+    void setGithubError(const QString &source, const QStringList &args = {});
     void setMessage(const QString &source, const QStringList &args = {});
     void setDiff(const QString &path, const QString &text);
     void clearCurrentFile();
@@ -252,6 +282,7 @@ private:
 
     QString m_repoPath;
     QString m_repoName;
+    bool m_repoValid = false;
     QString m_branch;
     QString m_upstream;
     int m_ahead = 0;
@@ -319,6 +350,20 @@ private:
     QStringList m_recentFiles;
     QString m_lastFile;
     int m_editorFontDelta = 0;
+
+    QNetworkAccessManager *m_network = nullptr;
+    QString m_githubUser;
+    QString m_githubToken;
+    QString m_projectsDir;
+    QVariantList m_githubRepos;
+    bool m_githubLoading = false;
+    QString m_githubErrorSource;
+    QStringList m_githubErrorArgs;
+    int m_githubGeneration = 0;
+    QProcess *m_cloneProcess = nullptr;
+    QString m_cloningRepo;
+    QString m_cloningDest;
+    QString m_cloneOutput;
 
     std::unique_ptr<QSettings> m_settings;
 

@@ -12,7 +12,7 @@ ApplicationWindow {
     minimumWidth: 960
     minimumHeight: 600
     visible: true
-    title: qsTr("%1 — Taller").arg(backend.repoName)
+    title: backend.repoValid ? qsTr("%1 — Taller").arg(backend.repoName) : "Taller"
     color: theme.background
     font.pixelSize: theme.textSize + 1
 
@@ -88,7 +88,7 @@ ApplicationWindow {
 
     // Dialogs.
     property string settingsError: ""
-    property string avisosError: ""
+    property string githubFilter: ""
 
     // Toolbar overflow menu.
     property bool fileMoreOpen: false
@@ -139,9 +139,18 @@ ApplicationWindow {
     readonly property int dockTabHeight: Math.max(38, win.controlHeight + 10)
 
     readonly property int editorPixelSize: Math.max(8, theme.textSize + 2 + backend.editorFontDelta)
-    readonly property bool hasAvisos: backend.files.indexOf("avisos/avisos.txt") >= 0
-                              || backend.scripts.indexOf("scripts/generar-entregas.py") >= 0
-    readonly property bool hasEntregasScript: backend.scripts.indexOf("scripts/generar-entregas.py") >= 0
+    readonly property var githubRows: {
+        const query = win.githubFilter.trim().toLowerCase()
+        const rows = []
+        const repos = backend.githubRepos
+        for (const repo of repos) {
+            const haystack = (String(repo.fullName) + " " + String(repo.description) + " "
+                              + String(repo.language)).toLowerCase()
+            if (query === "" || haystack.indexOf(query) >= 0)
+                rows.push(repo)
+        }
+        return rows
+    }
     readonly property var highlightColors: ({
         "comment": win.mix(theme.foreground, theme.background, 0.56),
         "string": theme.colors.green || theme.foreground,
@@ -494,6 +503,8 @@ ApplicationWindow {
     }
 
     function enableSplitView() {
+        if (!backend.repoValid)
+            return
         win.splitView = true
         if (win.altBackend === null) {
             win.altBackend = backend.createSecondary()
@@ -1262,41 +1273,39 @@ ApplicationWindow {
         }
     }
 
-    function openAvisosDialog() {
-        // If the main editor has unsaved edits to avisos.txt, start from them
-        // instead of the older copy on disk.
-        avisosArea.text = (backend.currentFile === "avisos/avisos.txt" && win.dirty)
-                ? editor.text : backend.readAvisos()
-        win.avisosError = ""
-        avisosDialog.open()
-        Qt.callLater(function () { avisosArea.forceActiveFocus() })
+    function openGithubDialog() {
+        win.githubFilter = ""
+        githubUserField.text = backend.githubUser
+        githubTokenField.text = ""
+        githubProjectsDirField.text = backend.projectsDir
+        githubFilterField.text = ""
+        backend.refreshGithubLocalState()
+        githubDialog.open()
+        if (backend.githubUser !== "")
+            backend.fetchGithubRepos()
+        Qt.callLater(function () {
+            if (backend.githubUser === "")
+                githubUserField.forceActiveFocus()
+        })
     }
 
-    function pad2(value) {
-        return value < 10 ? "0" + value : "" + value
-    }
-
-    function insertAvisoHeader() {
-        var now = new Date()
-        var header = "### [" + win.pad2(now.getDate()) + "/" + win.pad2(now.getMonth() + 1)
-                + "/" + now.getFullYear() + " " + win.pad2(now.getHours()) + ":"
-                + win.pad2(now.getMinutes()) + "] "
-        if (avisosArea.text.length > 0)
-            avisosArea.text = header + "\n\n" + avisosArea.text
-        else
-            avisosArea.text = header
-        avisosArea.cursorPosition = header.length
-        avisosArea.forceActiveFocus()
-    }
-
-    function saveAvisos(generate) {
-        if (!backend.saveAvisos(avisosArea.text)) {
-            win.avisosError = backend.message
+    function connectGithub() {
+        if (!backend.saveGithubSettings(githubUserField.text, githubTokenField.text,
+                                        githubProjectsDirField.text))
             return
+        githubTokenField.text = ""
+        backend.fetchGithubRepos()
+    }
+
+    function openGithubProject(repo) {
+        if (!repo)
+            return
+        if (repo.cloned) {
+            githubDialog.close()
+            win.runGuarded("repo", String(repo.localPath))
+        } else {
+            backend.cloneRepository(String(repo.fullName))
         }
-        avisosDialog.close()
-        if (generate && win.hasEntregasScript)
-            win.runGuarded("script", "scripts/generar-entregas.py")
     }
 
     function findCountText() {
@@ -1414,6 +1423,13 @@ ApplicationWindow {
         function onScriptChanged() {
             if (backend.scriptRunning)
                 win.dockTab = 2
+        }
+
+        function onCloneFinished(fullName, path, ok, error) {
+            if (!ok)
+                return
+            githubDialog.close()
+            win.runGuarded("repo", path)
         }
 
         function onOutputChanged() {
@@ -1568,11 +1584,20 @@ ApplicationWindow {
                         id: repoButton
                         objectName: "repoButton"
                         Layout.maximumWidth: 180
-                        text: backend.repoName + " ▾"
+                        text: (backend.repoValid ? backend.repoName : qsTr("Open repository")) + " ▾"
                         outline: true
                         onClicked: win.openSettings()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Change repository")
+                    }
+                    CompactButton {
+                        objectName: "githubButton"
+                        Layout.maximumWidth: 150
+                        text: qsTr("GitHub")
+                        outline: true
+                        onClicked: win.openGithubDialog()
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Connect a GitHub user and open their projects")
                     }
                     CompactButton {
                         id: branchButton
@@ -1618,18 +1643,10 @@ ApplicationWindow {
                     CompactButton {
                         objectName: "terminalButton"
                         text: qsTr("Terminal")
-                        enabled: backend.repoPath !== ""
+                        enabled: backend.repoValid
                         onClicked: backend.openTerminal()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Open a terminal in the repository")
-                    }
-                    CompactButton {
-                        objectName: "avisosButton"
-                        visible: win.hasAvisos
-                        text: qsTr("Avisos")
-                        onClicked: win.openAvisosDialog()
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Edit the notices in avisos/avisos.txt")
                     }
                     VDivider {}
                     CompactButton {
@@ -1643,6 +1660,7 @@ ApplicationWindow {
                         objectName: "agentButton"
                         text: "opencode"
                         Layout.leftMargin: 2
+                        enabled: backend.repoValid
                         onClicked: backend.openAgent()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Open opencode in the repository")
@@ -1859,7 +1877,9 @@ ApplicationWindow {
                                 anchors.centerIn: parent
                                 width: parent.width - 20
                                 visible: win.fileRows.length === 0
-                                text: win.fileFilter.trim() !== "" ? qsTr("No matching files") : qsTr("No files")
+                                text: win.fileFilter.trim() !== ""
+                                      ? qsTr("No matching files")
+                                      : (backend.repoValid ? qsTr("No files") : qsTr("No repository open."))
                                 horizontalAlignment: Text.AlignHCenter
                                 wrapMode: Text.Wrap
                                 color: win.mutedText
@@ -2025,6 +2045,7 @@ ApplicationWindow {
                                     leftPadding: 7
                                     rightPadding: 7
                                     accentText: win.splitView
+                                    enabled: backend.repoValid
                                     onClicked: win.toggleSplitView()
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Switch between one editor and two side-by-side files (Ctrl+\\)")
@@ -2225,7 +2246,7 @@ ApplicationWindow {
                         // Editor with a fixed gutter of line numbers; the code
                         // scrolls horizontally and the gutter follows vertical scroll.
                         Rectangle {
-                            visible: !win.isPreview && !win.showMarkupPreview
+                            visible: !win.isPreview && !win.showMarkupPreview && backend.repoValid
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             color: theme.background
@@ -2707,6 +2728,54 @@ ApplicationWindow {
                                             width: Math.max(1, sourceSize.width * displayScale)
                                             height: Math.max(1, sourceSize.height * displayScale)
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Shown when no repository is open yet.
+                        Rectangle {
+                            objectName: "welcomePane"
+                            visible: !backend.repoValid
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: theme.background
+                            z: 4
+
+                            ColumnLayout {
+                                anchors.centerIn: parent
+                                width: Math.min(parent.width - 48, 460)
+                                spacing: 14
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                    text: qsTr("No repository open")
+                                    font.bold: true
+                                    font.pixelSize: theme.textSize + 6
+                                    color: theme.foreground
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                    wrapMode: Text.Wrap
+                                    text: qsTr("Open a local git repository or connect a GitHub user to browse all their projects.")
+                                    color: win.mutedText
+                                    font.pixelSize: theme.textSize + 1
+                                }
+                                RowLayout {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    spacing: 10
+
+                                    SecondaryButton {
+                                        objectName: "welcomeGithubButton"
+                                        text: qsTr("GitHub projects")
+                                        onClicked: win.openGithubDialog()
+                                    }
+                                    PrimaryButton {
+                                        objectName: "welcomeOpenButton"
+                                        text: qsTr("Open repository")
+                                        onClicked: win.openSettings()
                                     }
                                 }
                             }
@@ -4574,7 +4643,7 @@ ApplicationWindow {
                 id: settingsRepoField
                 objectName: "settingsRepoField"
                 Layout.fillWidth: true
-                placeholderText: qsTr("~/Projects/web-profesor")
+                placeholderText: qsTr("~/Projects/my-project")
                 selectByMouse: true
                 onAccepted: win.applySettings()
                 onTextChanged: win.settingsError = ""
@@ -4654,12 +4723,12 @@ ApplicationWindow {
     }
 
     AppDialog {
-        id: avisosDialog
-        objectName: "avisosDialog"
+        id: githubDialog
+        objectName: "githubDialog"
         anchors.centerIn: Overlay.overlay
         modal: true
-        implicitWidth: 660
-        title: qsTr("Avisos")
+        implicitWidth: 780
+        title: qsTr("GitHub projects")
         closePolicy: Popup.CloseOnEscape
 
         contentItem: ColumnLayout {
@@ -4670,81 +4739,231 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("Each notice starts with a line like ### [dd/mm/yyyy hh:mm] Title, followed by its text. Newest notices go first.")
+                text: qsTr("Connect a GitHub user to list all their public projects. Add a token to include private repositories. Clones are saved in the projects folder.")
                 color: win.mutedText
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
 
-                SecondaryButton {
-                    objectName: "insertAvisoHeaderButton"
-                    text: qsTr("Insert notice header")
-                    focusPolicy: Qt.NoFocus
-                    onClicked: win.insertAvisoHeader()
-                }
-                Label {
-                    text: qsTr("avisos/avisos.txt")
-                    color: win.mutedText
-                    font.family: "monospace"
-                    font.pixelSize: theme.textSize
-                }
-                Item { Layout.fillWidth: true }
-            }
-            ScrollView {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 300
-                clip: true
-
-                TextArea {
-                    id: avisosArea
-                    objectName: "avisosArea"
+                AppField {
+                    id: githubUserField
+                    objectName: "githubUserField"
+                    Layout.preferredWidth: 220
+                    placeholderText: qsTr("GitHub user")
                     selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    font.family: "monospace"
-                    font.pixelSize: theme.textSize + 1
-                    color: theme.foreground
-                    selectionColor: theme.accent
-                    selectedTextColor: theme.accentForeground
-                    leftPadding: 12
-                    rightPadding: 12
-                    topPadding: 10
-                    bottomPadding: 10
-                    background: Rectangle {
-                        color: win.panelBackground
-                        border.width: 1
-                        border.color: avisosArea.activeFocus ? theme.accent : win.borderColor
-                        radius: Math.min(6, theme.radius)
-                    }
+                    onAccepted: win.connectGithub()
                 }
-            }
-            Label {
-                Layout.fillWidth: true
-                visible: win.avisosError !== ""
-                wrapMode: Text.Wrap
-                text: win.avisosError
-                color: win.dangerColor
+                AppField {
+                    id: githubTokenField
+                    objectName: "githubTokenField"
+                    Layout.fillWidth: true
+                    placeholderText: backend.githubTokenSaved
+                                   ? qsTr("Token saved (leave blank to keep it)")
+                                   : qsTr("Token (optional, for private repositories)")
+                    echoMode: TextInput.Password
+                    selectByMouse: true
+                    onAccepted: win.connectGithub()
+                }
+                PrimaryButton {
+                    objectName: "githubConnectButton"
+                    text: qsTr("Connect")
+                    enabled: !backend.githubLoading && !backend.cloning
+                    onClicked: win.connectGithub()
+                }
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
 
-                SecondaryButton {
-                    text: qsTr("Cancel")
-                    onClicked: avisosDialog.close()
+                Label {
+                    text: qsTr("Projects folder")
+                    color: theme.foreground
+                }
+                AppField {
+                    id: githubProjectsDirField
+                    objectName: "githubProjectsDirField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("~/Projects")
+                    selectByMouse: true
+                    onAccepted: win.connectGithub()
+                }
+                CompactButton {
+                    objectName: "githubForgetTokenButton"
+                    visible: backend.githubTokenSaved
+                    text: qsTr("Forget token")
+                    onClicked: backend.clearGithubToken()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppField {
+                    id: githubFilterField
+                    objectName: "githubFilterField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Filter projects by name, description or language")
+                    selectByMouse: true
+                    onTextChanged: win.githubFilter = text
+                }
+                Label {
+                    objectName: "githubCountLabel"
+                    visible: backend.githubUser !== "" && !backend.githubLoading
+                    text: qsTr("%Ln projects", "", backend.githubRepos.length)
+                    color: win.mutedText
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 360
+                color: win.panelBackground
+                border.width: 1
+                border.color: win.borderColor
+                radius: Math.min(6, theme.radius)
+
+                ListView {
+                    id: githubList
+                    objectName: "githubList"
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    clip: true
+                    spacing: 4
+                    model: win.githubRows
+                    ScrollBar.vertical: ScrollBar {}
+
+                    delegate: Rectangle {
+                        id: githubRow
+                        required property var modelData
+                        width: ListView.view.width
+                        height: Math.max(64, rowColumn.implicitHeight + 18)
+                        radius: Math.min(6, theme.radius)
+                        color: githubRowMouse.containsMouse ? win.hoverFill : "transparent"
+
+                        MouseArea {
+                            id: githubRowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            acceptedButtons: Qt.NoButton
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 8
+                            spacing: 10
+
+                            ColumnLayout {
+                                id: rowColumn
+                                Layout.fillWidth: true
+                                spacing: 3
+
+                                RowLayout {
+                                    spacing: 6
+
+                                    Label {
+                                        text: githubRow.modelData.fullName
+                                        font.bold: true
+                                        font.pixelSize: theme.textSize + 1
+                                        color: theme.foreground
+                                        elide: Text.ElideRight
+                                        Layout.maximumWidth: 360
+                                    }
+                                    Label {
+                                        visible: githubRow.modelData.isPrivate
+                                        text: qsTr("Private")
+                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                        color: win.warningColor
+                                    }
+                                    Label {
+                                        visible: githubRow.modelData.isFork
+                                        text: qsTr("Fork")
+                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                        color: win.mutedText
+                                    }
+                                    Label {
+                                        visible: githubRow.modelData.isArchived
+                                        text: qsTr("Archived")
+                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                        color: win.mutedText
+                                    }
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    visible: String(githubRow.modelData.description) !== ""
+                                    text: String(githubRow.modelData.description)
+                                    elide: Text.ElideRight
+                                    font.pixelSize: theme.textSize
+                                    color: win.mutedText
+                                }
+                                Label {
+                                    text: {
+                                        var parts = []
+                                        if (String(githubRow.modelData.language) !== "")
+                                            parts.push(String(githubRow.modelData.language))
+                                        if (String(githubRow.modelData.updatedAt) !== "")
+                                            parts.push(qsTr("Updated %1").arg(githubRow.modelData.updatedAt))
+                                        if (githubRow.modelData.cloned)
+                                            parts.push(qsTr("Cloned"))
+                                        return parts.join(" · ")
+                                    }
+                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                    color: win.subtleText
+                                }
+                            }
+                            CompactButton {
+                                text: qsTr("Open on GitHub")
+                                onClicked: Qt.openUrlExternally(String(githubRow.modelData.htmlUrl))
+                            }
+                            PrimaryButton {
+                                objectName: "githubRepoButton"
+                                text: githubRow.modelData.cloned ? qsTr("Open") : qsTr("Clone")
+                                enabled: !backend.cloning && !backend.githubLoading
+                                onClicked: win.openGithubProject(githubRow.modelData)
+                            }
+                        }
+                    }
+                }
+                Label {
+                    objectName: "githubStatusLabel"
+                    anchors.centerIn: parent
+                    width: parent.width - 32
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    visible: backend.githubLoading || win.githubRows.length === 0
+                    text: backend.githubLoading
+                          ? qsTr("Loading repositories…")
+                          : (backend.githubError !== ""
+                             ? backend.githubError
+                             : (backend.githubUser === ""
+                                ? qsTr("Enter a GitHub user and press Connect.")
+                                : qsTr("No repositories found.")))
+                    color: backend.githubError !== "" && !backend.githubLoading
+                           ? win.dangerColor : win.mutedText
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    objectName: "githubCloningLabel"
+                    visible: backend.cloning
+                    text: qsTr("Cloning %1…").arg(backend.cloningRepo)
+                    color: theme.accent
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+                Label {
+                    visible: backend.githubError !== "" && win.githubRows.length > 0
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: backend.githubError
+                    color: win.dangerColor
                 }
                 Item { Layout.fillWidth: true }
                 SecondaryButton {
-                    objectName: "saveAvisosButton"
-                    text: qsTr("Save")
-                    focusPolicy: Qt.NoFocus
-                    onClicked: win.saveAvisos(false)
-                }
-                PrimaryButton {
-                    objectName: "saveAndGenerateAvisosButton"
-                    visible: win.hasEntregasScript
-                    text: qsTr("Save and update the site")
-                    onClicked: win.saveAvisos(true)
+                    text: qsTr("Close")
+                    onClicked: githubDialog.close()
                 }
             }
         }

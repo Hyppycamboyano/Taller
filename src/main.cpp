@@ -1,4 +1,4 @@
-// taller — work on the web-profesor repository: edit files, commit and push
+// taller — work on local and GitHub projects: edit files, commit and push
 // with git, and open opencode in the repository to work on it with the agent.
 
 #include <QGuiApplication>
@@ -19,7 +19,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("taller");
-    app.setApplicationVersion("0.4.0");
+    app.setApplicationVersion("0.5.0");
 
     // Matches the window to taller.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers

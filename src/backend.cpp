@@ -9,8 +9,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMimeDatabase>
 #include <QMimeType>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -262,21 +268,86 @@ QString keepBothConflictSides(const QString &text) {
     return output.join('\n');
 }
 
+QString githubApiBase() {
+    QString base = qEnvironmentVariable("TALLER_GITHUB_API").trimmed();
+    if (base.isEmpty())
+        base = QStringLiteral("https://api.github.com");
+    while (base.endsWith('/'))
+        base.chop(1);
+    return base;
+}
+
+QNetworkRequest githubRequest(const QUrl &url, const QString &token) {
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Taller"));
+    request.setRawHeader("Accept", "application/vnd.github+json");
+    request.setRawHeader("X-GitHub-Api-Version", "2022-11-28");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(15000);
+    if (!token.isEmpty())
+        request.setRawHeader("Authorization", "Bearer " + token.toUtf8());
+    return request;
+}
+
+QString normalizeGithubUser(QString user) {
+    user = user.trimmed();
+    if (user.startsWith("http://") || user.startsWith("https://")) {
+        const QStringList parts = QUrl(user).path().split('/', Qt::SkipEmptyParts);
+        user = parts.isEmpty() ? QString() : parts.last();
+    } else if (user.startsWith("github.com/", Qt::CaseInsensitive)) {
+        user = user.mid(11);
+    } else if (user.startsWith("www.github.com/", Qt::CaseInsensitive)) {
+        user = user.mid(15);
+    }
+    while (user.endsWith('/'))
+        user.chop(1);
+    if (user.startsWith('@'))
+        user.remove(0, 1);
+    return user;
+}
+
+QVariantMap githubRepoMap(const QJsonObject &object, const QString &projectsDir) {
+    const QString name = object.value("name").toString();
+    const QString localPath = name.isEmpty() ? QString() : QDir(projectsDir).filePath(name);
+    QVariantMap repo;
+    repo["name"] = name;
+    repo["fullName"] = object.value("full_name").toString();
+    repo["description"] = object.value("description").toString();
+    repo["htmlUrl"] = object.value("html_url").toString();
+    repo["cloneUrl"] = object.value("clone_url").toString();
+    repo["isPrivate"] = object.value("private").toBool();
+    repo["isFork"] = object.value("fork").toBool();
+    repo["isArchived"] = object.value("archived").toBool();
+    repo["language"] = object.value("language").toString();
+    repo["defaultBranch"] = object.value("default_branch").toString();
+    repo["updatedAt"] = object.value("updated_at").toString().left(10);
+    repo["localPath"] = localPath;
+    repo["cloned"] = !localPath.isEmpty() && QFileInfo::exists(localPath + "/.git");
+    return repo;
+}
+
 } // namespace
 
 Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
+    m_projectsDir = expandHome(QDir::homePath() + "/Projects");
     if (repoPath.isEmpty()) {
         m_settings = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::UserScope, "taller", "taller");
         const QString env = qEnvironmentVariable("TALLER_REPO");
-        m_repoPath = env.isEmpty()
-            ? m_settings->value("repoPath", QDir::homePath() + "/Projects/web-profesor").toString()
-            : env;
+        if (!env.isEmpty())
+            m_repoPath = env;
+        else
+            m_repoPath = m_settings->value("repoPath").toString();
+        m_githubUser = m_settings->value("githubUser").toString();
+        m_githubToken = m_settings->value("githubToken").toString();
+        const QString savedProjects = m_settings->value("projectsDir").toString();
+        if (!savedProjects.isEmpty())
+            m_projectsDir = expandHome(savedProjects);
     } else {
         // Tests pass their own repository, so they never read or write the user's settings.
         m_repoPath = repoPath;
     }
-    m_repoPath = expandHome(m_repoPath);
-    m_repoName = QFileInfo(m_repoPath).fileName();
+    m_repoPath = m_repoPath.isEmpty() ? QString() : expandHome(m_repoPath);
+    m_repoName = m_repoPath.isEmpty() ? QString() : QFileInfo(m_repoPath).fileName();
     loadRepoPrefs();
 
     // The repository is touched from outside too (a commit from opencode, a
@@ -324,7 +395,7 @@ Backend::~Backend() {
 }
 
 bool Backend::validRepo() const {
-    return QFileInfo::exists(m_repoPath + "/.git");
+    return !m_repoPath.isEmpty() && QFileInfo::exists(m_repoPath + "/.git");
 }
 
 bool Backend::validRelativePath(const QString &path, QString *clean) const {
@@ -641,8 +712,13 @@ void Backend::updateDerivedFiles() {
 
 void Backend::refresh() {
     const int generation = ++m_generation;
+    const bool nowValid = validRepo();
+    if (nowValid != m_repoValid) {
+        m_repoValid = nowValid;
+        emit repoChanged();
+    }
     updateMergeState();
-    if (!validRepo()) {
+    if (!nowValid) {
         const bool hadFiles = !m_files.isEmpty(), hadChanges = !m_changes.isEmpty();
         m_files.clear();
         m_scripts.clear();
@@ -670,7 +746,10 @@ void Backend::refresh() {
             emit branchesChanged();
             emit historyChanged();
         }
-        setMessage(trSource("Not a git repository: %1"), {m_repoPath});
+        if (m_repoPath.isEmpty())
+            setMessage(trSource("No repository open."));
+        else
+            setMessage(trSource("Not a git repository: %1"), {m_repoPath});
         return;
     }
     watchRepo();
@@ -2348,6 +2427,7 @@ bool Backend::setRepoPath(const QString &path) {
 
     m_repoPath = clean;
     m_repoName = QFileInfo(clean).fileName();
+    m_repoValid = validRepo();
     m_branch.clear();
     m_upstream.clear();
     m_ahead = m_behind = 0;
@@ -2406,40 +2486,310 @@ bool Backend::setRepoPath(const QString &path) {
     return true;
 }
 
-QString Backend::readAvisos() const {
-    QFile file(m_repoPath + "/avisos/avisos.txt");
-    if (!file.open(QIODevice::ReadOnly))
+QString Backend::githubError() const {
+    if (m_githubErrorSource.isEmpty())
         return {};
-    return QString::fromUtf8(file.readAll());
+    QString text = QCoreApplication::translate("Backend", m_githubErrorSource.toUtf8().constData());
+    for (int i = 0; i < m_githubErrorArgs.size(); ++i)
+        text.replace(QStringLiteral("%%1").arg(i + 1), m_githubErrorArgs.at(i));
+    return text;
 }
 
-bool Backend::saveAvisos(const QString &text) {
-    if (!validRepo()) {
-        setMessage(trSource("Not a git repository: %1"), {m_repoPath});
+void Backend::setGithubError(const QString &source, const QStringList &args) {
+    if (source == m_githubErrorSource && args == m_githubErrorArgs)
+        return;
+    m_githubErrorSource = source;
+    m_githubErrorArgs = args;
+    emit githubChanged();
+}
+
+QNetworkAccessManager *Backend::network() {
+    if (!m_network)
+        m_network = new QNetworkAccessManager(this);
+    return m_network;
+}
+
+bool Backend::saveGithubSettings(const QString &user, const QString &token, const QString &projectsDir) {
+    const QString normalized = normalizeGithubUser(user);
+    static const QRegularExpression validUser(QStringLiteral("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$"));
+    if (normalized.isEmpty()) {
+        setGithubError(trSource("Write a GitHub user first."));
         return false;
     }
-    const QString relative = QStringLiteral("avisos/avisos.txt");
-    const QString full = m_repoPath + "/" + relative;
-    if (!QDir().mkpath(QFileInfo(full).absolutePath())) {
-        setMessage(trSource("Could not save %1: %2"), {relative, QStringLiteral("avisos")});
+    if (!validUser.match(normalized).hasMatch()) {
+        setGithubError(trSource("Invalid GitHub user: %1"), {user.trimmed()});
         return false;
     }
-    QSaveFile file(full);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly)) {
-        setMessage(trSource("Could not save %1: %2"), {relative, file.errorString()});
-        return false;
+    QString rawDir = projectsDir.trimmed();
+    if (rawDir.isEmpty())
+        rawDir = QDir::homePath() + "/Projects";
+    QString dir = expandHome(rawDir);
+    if (!QDir::isAbsolutePath(dir))
+        dir = QDir::cleanPath(QDir::homePath() + "/" + dir);
+
+    const bool changedUser = normalized != m_githubUser;
+    const QString trimmedToken = token.trimmed();
+    if (!trimmedToken.isEmpty())
+        m_githubToken = trimmedToken;
+    m_githubUser = normalized;
+    m_projectsDir = dir;
+    if (m_settings) {
+        m_settings->setValue("githubUser", m_githubUser);
+        if (!m_githubToken.isEmpty())
+            m_settings->setValue("githubToken", m_githubToken);
+        m_settings->setValue("projectsDir", m_projectsDir);
+        m_settings->sync();
     }
-    const QByteArray data = text.toUtf8();
-    if (file.write(data) != data.size() || !file.commit()) {
-        setMessage(trSource("Could not save %1: %2"), {relative, file.errorString()});
-        return false;
+    if (changedUser) {
+        ++m_githubGeneration;
+        m_githubLoading = false;
+        m_githubRepos.clear();
     }
-    if (m_currentFile == relative)
-        reloadCurrent();
-    setMessage(trSource("Saved %1"), {relative});
-    refresh();
+    m_githubErrorSource.clear();
+    m_githubErrorArgs.clear();
+    refreshGithubLocalState();
     return true;
+}
+
+void Backend::clearGithubToken() {
+    if (m_githubToken.isEmpty())
+        return;
+    m_githubToken.clear();
+    if (m_settings) {
+        m_settings->remove("githubToken");
+        m_settings->sync();
+    }
+    emit githubChanged();
+}
+
+void Backend::fetchGithubRepos() {
+    const int generation = ++m_githubGeneration;
+    m_githubRepos.clear();
+    m_githubLoading = false;
+    m_githubErrorSource.clear();
+    m_githubErrorArgs.clear();
+    const QString user = m_githubUser.trimmed();
+    if (user.isEmpty()) {
+        setGithubError(trSource("Write a GitHub user first."));
+        return;
+    }
+    m_githubLoading = true;
+    emit githubChanged();
+
+    if (!m_githubToken.isEmpty()) {
+        QNetworkReply *reply = network()->get(githubRequest(QUrl(githubApiBase() + "/user"), m_githubToken));
+        connect(reply, &QNetworkReply::finished, this, [this, reply, generation, user] {
+            reply->deleteLater();
+            if (generation != m_githubGeneration)
+                return;
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status != 200 || reply->error() != QNetworkReply::NoError) {
+                m_githubLoading = false;
+                if (status == 401 || status == 403)
+                    setGithubError(trSource("GitHub rejected the token."));
+                else if (status == 404)
+                    setGithubError(trSource("GitHub user not found: %1"), {user});
+                else
+                    setGithubError(trSource("Could not reach GitHub: %1"), {reply->errorString()});
+                return;
+            }
+            const QJsonObject object = QJsonDocument::fromJson(reply->readAll()).object();
+            const QString login = object.value("login").toString();
+            const QString endpoint = login.compare(user, Qt::CaseInsensitive) == 0
+                ? QStringLiteral("/user/repos?affiliation=owner&sort=updated")
+                : QStringLiteral("/users/%1/repos?sort=updated")
+                      .arg(QString::fromLatin1(QUrl::toPercentEncoding(user)));
+            requestGithubPage(generation, endpoint, 1, {});
+        });
+        return;
+    }
+
+    const QString endpoint = QStringLiteral("/users/%1/repos?sort=updated")
+                                 .arg(QString::fromLatin1(QUrl::toPercentEncoding(user)));
+    requestGithubPage(generation, endpoint, 1, {});
+}
+
+void Backend::requestGithubPage(int generation, const QString &endpoint, int page,
+                                const QVariantList &accumulated) {
+    if (generation != m_githubGeneration)
+        return;
+    const QString separator = endpoint.contains('?') ? QStringLiteral("&") : QStringLiteral("?");
+    const QUrl url(githubApiBase() + endpoint + separator + "per_page=100&page=" + QString::number(page));
+    QNetworkReply *reply = network()->get(githubRequest(url, m_githubToken));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, endpoint, page, accumulated] {
+        reply->deleteLater();
+        if (generation != m_githubGeneration)
+            return;
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status != 200 || reply->error() != QNetworkReply::NoError) {
+            m_githubLoading = false;
+            if (status == 404)
+                setGithubError(trSource("GitHub user not found: %1"), {m_githubUser});
+            else if (status == 401)
+                setGithubError(trSource("GitHub rejected the token."));
+            else if (status == 403)
+                setGithubError(trSource("GitHub refused the request. Check the token or try again later."));
+            else
+                setGithubError(trSource("Could not reach GitHub: %1"), {reply->errorString()});
+            return;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(reply->readAll(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isArray()) {
+            m_githubLoading = false;
+            setGithubError(trSource("GitHub returned an unexpected response."));
+            return;
+        }
+        const QJsonArray array = document.array();
+        QVariantList next = accumulated;
+        for (const QJsonValue &value : array)
+            next << githubRepoMap(value.toObject(), m_projectsDir);
+        if (array.size() == 100) {
+            requestGithubPage(generation, endpoint, page + 1, next);
+            return;
+        }
+        m_githubLoading = false;
+        m_githubRepos = next;
+        m_githubErrorSource.clear();
+        m_githubErrorArgs.clear();
+        emit githubChanged();
+    });
+}
+
+void Backend::refreshGithubLocalState() {
+    if (!m_githubRepos.isEmpty()) {
+        QVariantList updated;
+        for (const QVariant &value : m_githubRepos) {
+            QVariantMap repo = value.toMap();
+            const QString name = repo.value("name").toString();
+            const QString localPath = name.isEmpty() ? QString() : QDir(m_projectsDir).filePath(name);
+            repo["localPath"] = localPath;
+            repo["cloned"] = !localPath.isEmpty() && QFileInfo::exists(localPath + "/.git");
+            updated << repo;
+        }
+        m_githubRepos = updated;
+    }
+    emit githubChanged();
+}
+
+void Backend::cloneRepository(const QString &fullName) {
+    if (m_cloneProcess) {
+        setGithubError(trSource("A clone is already running."));
+        return;
+    }
+    QVariantMap found;
+    for (const QVariant &value : m_githubRepos) {
+        const QVariantMap repo = value.toMap();
+        if (repo.value("fullName").toString() == fullName) {
+            found = repo;
+            break;
+        }
+    }
+    if (found.isEmpty()) {
+        setGithubError(trSource("Repository not found: %1"), {fullName});
+        return;
+    }
+    const QString name = found.value("name").toString();
+    if (name.isEmpty() || name.contains('/') || name == "." || name == "..") {
+        setGithubError(trSource("Invalid repository name: %1"), {name});
+        return;
+    }
+    const QString dest = QDir(m_projectsDir).filePath(name);
+    if (QFileInfo::exists(dest + "/.git")) {
+        refreshGithubLocalState();
+        emit cloneFinished(fullName, dest, true, {});
+        return;
+    }
+    if (QFileInfo::exists(dest)) {
+        setGithubError(trSource("Folder already exists and is not a git repository: %1"), {dest});
+        emit cloneFinished(fullName, dest, false, githubError());
+        return;
+    }
+    if (!QDir().mkpath(m_projectsDir)) {
+        setGithubError(trSource("Could not create the projects folder: %1"), {m_projectsDir});
+        emit cloneFinished(fullName, dest, false, githubError());
+        return;
+    }
+    const QString cloneUrl = found.value("cloneUrl").toString();
+    const QUrl parsedUrl(cloneUrl);
+    const QString scheme = parsedUrl.scheme().toLower();
+    if (!parsedUrl.isValid() || cloneUrl.isEmpty()
+        || (scheme != "https" && scheme != "http" && scheme != "file")) {
+        setGithubError(trSource("The repository has no valid clone URL."));
+        emit cloneFinished(fullName, dest, false, githubError());
+        return;
+    }
+    if (QStandardPaths::findExecutable("git").isEmpty()) {
+        setGithubError(trSource("Could not run git."));
+        emit cloneFinished(fullName, dest, false, githubError());
+        return;
+    }
+
+    auto *process = new QProcess(this);
+    auto *locker = new QEventLoopLocker;
+    m_cloneProcess = process;
+    m_cloningRepo = fullName;
+    m_cloningDest = dest;
+    m_cloneOutput.clear();
+    emit cloneChanged();
+    process->setWorkingDirectory(m_projectsDir);
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("GIT_TERMINAL_PROMPT", "0");
+    process->setProcessEnvironment(environment);
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
+        const QByteArray data = process->readAllStandardOutput();
+        if (!data.isEmpty()) {
+            m_cloneOutput += QString::fromUtf8(data);
+            if (m_cloneOutput.size() > 4000)
+                m_cloneOutput = m_cloneOutput.right(4000);
+        }
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, locker](int code, QProcess::ExitStatus status) {
+                finishClone(process, locker, code == 0 && status == QProcess::NormalExit);
+            });
+    connect(process, &QProcess::errorOccurred, this, [this, process, locker](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        finishClone(process, locker, false, process->errorString());
+    });
+    process->start("git", {"clone", "--", cloneUrl, dest});
+}
+
+void Backend::finishClone(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error) {
+    if (process != m_cloneProcess)
+        return;
+    const QString fullName = m_cloningRepo;
+    const QString dest = m_cloningDest;
+    const QByteArray rest = process->readAllStandardOutput();
+    if (!rest.isEmpty()) {
+        m_cloneOutput += QString::fromUtf8(rest);
+        if (m_cloneOutput.size() > 4000)
+            m_cloneOutput = m_cloneOutput.right(4000);
+    }
+    m_cloneProcess = nullptr;
+    m_cloningRepo.clear();
+    m_cloningDest.clear();
+    delete locker;
+    process->deleteLater();
+    QString detail = error.trimmed();
+    if (detail.isEmpty())
+        detail = m_cloneOutput.trimmed();
+    m_cloneOutput.clear();
+    emit cloneChanged();
+    if (ok) {
+        refreshGithubLocalState();
+        setMessage(trSource("Cloned %1"), {fullName});
+        emit cloneFinished(fullName, dest, true, {});
+        return;
+    }
+    const QStringList lines = detail.split('\n', Qt::SkipEmptyParts);
+    const QString last = lines.isEmpty()
+        ? QCoreApplication::translate("Backend", trSource("Could not run git."))
+        : lines.last().trimmed();
+    setGithubError(trSource("Could not clone %1: %2"), {fullName, last});
+    emit cloneFinished(fullName, dest, false, githubError());
 }
 
 QString Backend::languageFor(const QString &path) const {

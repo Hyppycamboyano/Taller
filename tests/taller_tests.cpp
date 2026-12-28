@@ -1,6 +1,7 @@
 #include <QClipboard>
 #include <QDir>
 #include <QFile>
+#include <QHostAddress>
 #include <QImage>
 #include <QGuiApplication>
 #include <QJsonDocument>
@@ -23,7 +24,11 @@
 #include <QTextDocument>
 #include <QTextFragment>
 #include <QTextLayout>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QtTest>
+#include <functional>
+#include <memory>
 
 #include "backend.h"
 #include "highlighter.h"
@@ -109,6 +114,76 @@ struct EnvGuard {
             qunsetenv(name.constData());
     }
 };
+
+struct MockReply {
+    int status = 200;
+    QByteArray body;
+};
+
+// A tiny local GitHub API: records every request (path and Authorization
+// header) and answers with the test's handler, so no real network is used.
+struct MockGithubServer {
+    QTcpServer server;
+    QList<QPair<QString, QByteArray>> requests;
+    std::function<MockReply(const QString &path, const QByteArray &auth)> handler;
+
+    MockGithubServer() {
+        server.listen(QHostAddress::LocalHost, 0);
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+            while (QTcpSocket *socket = server.nextPendingConnection()) {
+                auto buffer = std::make_shared<QByteArray>();
+                QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer] {
+                    buffer->append(socket->readAll());
+                    const int end = buffer->indexOf("\r\n\r\n");
+                    if (end < 0)
+                        return;
+                    const QList<QByteArray> lines = buffer->left(end).split('\n');
+                    const QList<QByteArray> first = lines.value(0).trimmed().split(' ');
+                    const QString path = QString::fromLatin1(first.value(1));
+                    QByteArray auth;
+                    for (int i = 1; i < lines.size(); ++i) {
+                        const QByteArray line = lines.at(i).trimmed();
+                        if (line.toLower().startsWith("authorization:"))
+                            auth = line.mid(line.indexOf(':') + 1).trimmed();
+                    }
+                    requests.append({path, auth});
+                    const MockReply reply = handler ? handler(path, auth) : MockReply{};
+                    const QByteArray statusText = reply.status == 404 ? "Not Found"
+                        : (reply.status == 401 ? "Unauthorized"
+                           : (reply.status == 403 ? "Forbidden" : "OK"));
+                    socket->write("HTTP/1.1 " + QByteArray::number(reply.status) + " " + statusText
+                                  + "\r\nContent-Type: application/json\r\nContent-Length: "
+                                  + QByteArray::number(reply.body.size())
+                                  + "\r\nConnection: close\r\n\r\n" + reply.body);
+                    socket->disconnectFromHost();
+                });
+                QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+
+    QString baseUrl() const {
+        return QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+    }
+};
+
+QJsonObject githubRepoJson(const QString &name, const QString &description,
+                           const QString &cloneUrl, bool isPrivate = false,
+                           bool isFork = false, bool isArchived = false) {
+    return QJsonObject{
+        {"name", name},
+        {"full_name", "octocat/" + name},
+        {"description", description},
+        {"html_url", "https://github.com/octocat/" + name},
+        {"clone_url", cloneUrl},
+        {"private", isPrivate},
+        {"fork", isFork},
+        {"archived", isArchived},
+        {"language", "C++"},
+        {"default_branch", "main"},
+        {"updated_at", "2026-12-27T10:00:00Z"},
+    };
+}
 
 bool sawOperation(const QSignalSpy &spy, const QString &operation, bool ok) {
     for (const QList<QVariant> &call : spy) {
@@ -628,27 +703,6 @@ private slots:
         QVERIFY(!backend.scriptRunning());
     }
 
-    void backendEditsAvisos() {
-        QTemporaryDir dir;
-        const QString repo = makeRepo(dir.path());
-        QVERIFY(QDir(repo).mkpath("avisos"));
-        const QString oldText = "### [01/01/2026 09:00] Viejo\n\nHola\n";
-        QVERIFY(write(repo + "/avisos/avisos.txt", oldText.toUtf8()));
-
-        Backend backend(repo);
-        QTRY_VERIFY(backend.files().contains("avisos/avisos.txt"));
-        QCOMPARE(backend.readAvisos(), oldText);
-        backend.openFile("avisos/avisos.txt");
-        QCOMPARE(backend.fileContent(), oldText);
-
-        const QString newText = "### [27/12/2026 10:00] Nuevo\n\nCuerpo\n";
-        QVERIFY(backend.saveAvisos(newText));
-        QCOMPARE(backend.readAvisos(), newText);
-        QTRY_COMPARE(backend.fileContent(), newText);
-        QTRY_VERIFY(backend.changedPaths().contains("avisos/avisos.txt"));
-        QVERIFY(backend.message().contains("Saved avisos/avisos.txt"));
-    }
-
     void backendRemembersRecentFilesAndSwitchesRepository() {
         QTemporaryDir dir, otherDir;
         const QString repo = makeRepo(dir.path());
@@ -718,6 +772,218 @@ private slots:
             QCOMPARE(ui.value("sidebarWidth").toInt(), 310);
             QCOMPARE(ui.value("changesHeight").toInt(), 190);
         }
+    }
+
+    void backendConnectsToGithubAndListsRepositories() {
+        QTemporaryDir config, projects;
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard apiGuard("TALLER_GITHUB_API");
+        configGuard.set(config.path().toUtf8());
+        repoGuard.unset();
+        MockGithubServer mock;
+        apiGuard.set(mock.baseUrl().toUtf8());
+
+        // A full first page (100 repositories) makes the backend ask for page 2.
+        QJsonArray page1;
+        for (int i = 0; i < 100; ++i) {
+            const QString name = QString("repo-%1").arg(i, 3, 10, QChar('0'));
+            page1.append(githubRepoJson(name, "Descripción " + name,
+                                        "https://github.com/octocat/" + name + ".git",
+                                        i == 0, i == 1, i == 2));
+        }
+        const QJsonArray page2{githubRepoJson("demo", "Proyecto de ejemplo",
+                                              "https://github.com/octocat/demo.git")};
+        const QString firstEndpoint = "/users/octocat/repos?sort=updated&per_page=100&page=1";
+        const QString secondEndpoint = "/users/octocat/repos?sort=updated&per_page=100&page=2";
+        mock.handler = [&](const QString &path, const QByteArray &auth) -> MockReply {
+            if (path == firstEndpoint)
+                return {200, QJsonDocument(page1).toJson(QJsonDocument::Compact)};
+            if (path == secondEndpoint)
+                return {200, QJsonDocument(page2).toJson(QJsonDocument::Compact)};
+            if (path == "/user") {
+                if (auth != "Bearer secret-token")
+                    return {401, "{\"message\":\"Bad credentials\"}"};
+                return {200, "{\"login\":\"octocat\"}"};
+            }
+            if (path == "/user/repos?affiliation=owner&sort=updated&per_page=100&page=1") {
+                if (auth != "Bearer secret-token")
+                    return {401, "{\"message\":\"Bad credentials\"}"};
+                return {200, QJsonDocument(QJsonArray{githubRepoJson(
+                                    "demo", "Proyecto de ejemplo",
+                                    "https://github.com/octocat/demo.git", true)})
+                                    .toJson(QJsonDocument::Compact)};
+            }
+            return {404, "{\"message\":\"Not Found\"}"};
+        };
+        QVERIFY(QDir(projects.path()).mkpath("repo-000/.git"));
+
+        {
+            Backend backend;
+            QVERIFY(!backend.repoValid());
+            QCOMPARE(backend.repoPath(), QString());
+            QCOMPARE(backend.projectsDir(), QDir::homePath() + "/Projects");
+
+            QVERIFY(!backend.saveGithubSettings("not a user!", "", projects.path()));
+            QVERIFY(backend.githubError().contains("Invalid GitHub user"));
+            QVERIFY(!backend.saveGithubSettings("", "", projects.path()));
+            QVERIFY(backend.githubError().contains("Write a GitHub user first."));
+
+            // A profile URL or @handle is reduced to the username.
+            QVERIFY(backend.saveGithubSettings("https://github.com/@octocat/", "",
+                                               projects.path()));
+            QCOMPARE(backend.githubUser(), QString("octocat"));
+            QCOMPARE(backend.projectsDir(), projects.path());
+            QVERIFY(!backend.githubTokenSaved());
+
+            backend.fetchGithubRepos();
+            QTRY_VERIFY(!backend.githubLoading());
+            QCOMPARE(backend.githubError(), QString());
+            QCOMPARE(backend.githubRepos().size(), 101);
+            const QVariantMap first = backend.githubRepos().first().toMap();
+            QCOMPARE(first.value("name").toString(), QString("repo-000"));
+            QCOMPARE(first.value("fullName").toString(), QString("octocat/repo-000"));
+            QCOMPARE(first.value("description").toString(), QString("Descripción repo-000"));
+            QCOMPARE(first.value("htmlUrl").toString(), QString("https://github.com/octocat/repo-000"));
+            QCOMPARE(first.value("cloneUrl").toString(), QString("https://github.com/octocat/repo-000.git"));
+            QCOMPARE(first.value("language").toString(), QString("C++"));
+            QCOMPARE(first.value("updatedAt").toString(), QString("2026-12-27"));
+            QCOMPARE(first.value("isPrivate").toBool(), true);
+            QCOMPARE(first.value("isFork").toBool(), false);
+            QCOMPARE(first.value("isArchived").toBool(), false);
+            const QVariantMap second = backend.githubRepos().at(1).toMap();
+            QCOMPARE(second.value("isFork").toBool(), true);
+            QCOMPARE(second.value("isArchived").toBool(), false);
+            const QVariantMap third = backend.githubRepos().at(2).toMap();
+            QCOMPARE(third.value("isArchived").toBool(), true);
+            QCOMPARE(first.value("localPath").toString(), projects.path() + "/repo-000");
+            QCOMPARE(first.value("cloned").toBool(), true);
+            const QVariantMap last = backend.githubRepos().last().toMap();
+            QCOMPARE(last.value("name").toString(), QString("demo"));
+            QCOMPARE(last.value("isPrivate").toBool(), false);
+            QCOMPARE(last.value("cloned").toBool(), false);
+
+            // With a token the backend first checks who it belongs to, then
+            // lists the authenticated user's own repositories (private ones too).
+            QVERIFY(backend.saveGithubSettings("octocat", "secret-token", projects.path()));
+            QVERIFY(backend.githubTokenSaved());
+            mock.requests.clear();
+            backend.fetchGithubRepos();
+            QTRY_VERIFY(!backend.githubLoading());
+            QCOMPARE(backend.githubError(), QString());
+            QCOMPARE(backend.githubRepos().size(), 1);
+            QCOMPARE(backend.githubRepos().first().toMap().value("isPrivate").toBool(), true);
+            bool sawUserCheck = false, sawOwnRepos = false;
+            for (const auto &request : mock.requests) {
+                if (request.first == "/user" && request.second == "Bearer secret-token")
+                    sawUserCheck = true;
+                if (request.first == "/user/repos?affiliation=owner&sort=updated&per_page=100&page=1"
+                    && request.second == "Bearer secret-token")
+                    sawOwnRepos = true;
+            }
+            QVERIFY(sawUserCheck);
+            QVERIFY(sawOwnRepos);
+
+            QVERIFY(QDir(projects.path()).mkpath("demo/.git"));
+            backend.refreshGithubLocalState();
+            QVERIFY(backend.githubRepos().first().toMap().value("cloned").toBool());
+        }
+        {
+            // Settings survive a restart, including the token (never exposed as text).
+            Backend backend;
+            QCOMPARE(backend.githubUser(), QString("octocat"));
+            QCOMPARE(backend.projectsDir(), projects.path());
+            QVERIFY(backend.githubTokenSaved());
+            QVERIFY(!backend.repoValid());
+
+            backend.clearGithubToken();
+            QVERIFY(!backend.githubTokenSaved());
+            mock.handler = [](const QString &, const QByteArray &) -> MockReply {
+                return {404, "{\"message\":\"Not Found\"}"};
+            };
+            backend.fetchGithubRepos();
+            QTRY_VERIFY(!backend.githubLoading());
+            QVERIFY(backend.githubError().contains("GitHub user not found"));
+        }
+        {
+            Backend backend;
+            QVERIFY(!backend.githubTokenSaved());
+        }
+    }
+
+    void backendClonesGithubRepository() {
+        QTemporaryDir config, projects, sourceDir;
+        QVERIFY(QDir(sourceDir.path()).mkpath("source-demo"));
+        const QString source = makeRepo(sourceDir.path() + "/source-demo");
+        const QString sourceUrl = QUrl::fromLocalFile(source).toString();
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard apiGuard("TALLER_GITHUB_API");
+        configGuard.set(config.path().toUtf8());
+        repoGuard.unset();
+        MockGithubServer mock;
+        apiGuard.set(mock.baseUrl().toUtf8());
+
+        QJsonArray repos;
+        repos.append(githubRepoJson("demo", "Proyecto de ejemplo", sourceUrl));
+        repos.append(githubRepoJson("occupied", "Carpeta ocupada", sourceUrl));
+        mock.handler = [&](const QString &path, const QByteArray &) -> MockReply {
+            if (path.contains("/users/octocat/repos"))
+                return {200, QJsonDocument(repos).toJson(QJsonDocument::Compact)};
+            return {404, "{\"message\":\"Not Found\"}"};
+        };
+
+        Backend backend;
+        QVERIFY(backend.saveGithubSettings("octocat", "", projects.path()));
+        backend.fetchGithubRepos();
+        QTRY_VERIFY(!backend.githubLoading());
+        QCOMPARE(backend.githubRepos().size(), 2);
+        QVERIFY(!backend.githubRepos().first().toMap().value("cloned").toBool());
+
+        // Cloning runs git asynchronously into the projects folder.
+        QSignalSpy cloneSpy(&backend, &Backend::cloneFinished);
+        backend.cloneRepository("octocat/demo");
+        QTRY_VERIFY(!backend.cloning());
+        QTRY_COMPARE(cloneSpy.count(), 1);
+        QCOMPARE(cloneSpy.first().at(0).toString(), QString("octocat/demo"));
+        QCOMPARE(cloneSpy.first().at(1).toString(), projects.path() + "/demo");
+        QCOMPARE(cloneSpy.first().at(2).toBool(), true);
+        QVERIFY(QFileInfo::exists(projects.path() + "/demo/.git"));
+        QCOMPARE(QString::fromUtf8([&] {
+                     QFile file(projects.path() + "/demo/README.md");
+                     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+                 }()),
+                 QString("# Demo\n"));
+        QVERIFY(backend.githubRepos().first().toMap().value("cloned").toBool());
+        QVERIFY(backend.message().contains("Cloned octocat/demo"));
+
+        // Cloning something already cloned succeeds without running git again.
+        cloneSpy.clear();
+        backend.cloneRepository("octocat/demo");
+        QTRY_COMPARE(cloneSpy.count(), 1);
+        QCOMPARE(cloneSpy.first().at(2).toBool(), true);
+
+        // A folder that is not a git repository is not overwritten.
+        QVERIFY(QDir(projects.path()).mkpath("occupied"));
+        QVERIFY(write(projects.path() + "/occupied/keep.txt", "keep\n"));
+        mock.handler = [&](const QString &path, const QByteArray &) -> MockReply {
+            if (path.contains("/users/octocat/repos"))
+                return {200, QJsonDocument(QJsonArray{githubRepoJson("occupied", "", sourceUrl)})
+                                    .toJson(QJsonDocument::Compact)};
+            return {404, "{\"message\":\"Not Found\"}"};
+        };
+        backend.fetchGithubRepos();
+        QTRY_VERIFY(!backend.githubLoading());
+        cloneSpy.clear();
+        backend.cloneRepository("octocat/occupied");
+        QTRY_COMPARE(cloneSpy.count(), 1);
+        QCOMPARE(cloneSpy.first().at(2).toBool(), false);
+        QVERIFY(cloneSpy.first().at(3).toString().contains("Folder already exists"));
+        QVERIFY(QFileInfo::exists(projects.path() + "/occupied/keep.txt"));
+
+        // Unknown names are rejected.
+        backend.cloneRepository("octocat/missing");
+        QVERIFY(backend.githubError().contains("Repository not found"));
     }
 
     void backendStagesPerFileAndDiscards() {
@@ -1537,16 +1803,13 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
-    void windowHandlesChangesHistoryScriptsAvisosAndSettings() {
+    void windowHandlesChangesHistoryScriptsAndSettings() {
         QTemporaryDir dir, otherDir;
         const QString repo = makeRepo(dir.path());
         QVERIFY(QDir(repo).mkpath("scripts"));
-        QVERIFY(write(repo + "/scripts/generar-entregas.py", "print('sitio actualizado')\n"));
-        QVERIFY(QDir(repo).mkpath("avisos"));
-        const QString oldAvisos = "### [01/01/2026 09:00] Viejo\n\nHola\n";
-        QVERIFY(write(repo + "/avisos/avisos.txt", oldAvisos.toUtf8()));
+        QVERIFY(write(repo + "/scripts/build.py", "print('compilado')\n"));
         QVERIFY(runGit(repo, {"add", "-A"}));
-        QVERIFY(runGit(repo, {"commit", "-m", "Scripts y avisos"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Scripts"}));
         const QString other = makeRepo(otherDir.path());
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
@@ -1679,7 +1942,7 @@ private slots:
         window->setProperty("dockTab", 2);
         QQuickItem *scriptButton = nullptr;
         QTRY_VERIFY((scriptButton = item(window->contentItem(), "scriptButton")) != nullptr);
-        QCOMPARE(scriptButton->property("text").toString(), QString("generar-entregas.py"));
+        QCOMPARE(scriptButton->property("text").toString(), QString("build.py"));
         editor->setProperty("text", "# Demo\n\nCambio confirmado\nSin guardar\n");
         QTRY_VERIFY(window->property("dirty").toBool());
         QVERIFY(QMetaObject::invokeMethod(scriptButton, "clicked"));
@@ -1690,40 +1953,13 @@ private slots:
         auto *saveContinue = discard->findChild<QObject *>("discardSaveButton");
         QVERIFY(saveContinue);
         QVERIFY(QMetaObject::invokeMethod(saveContinue, "clicked"));
-        QTRY_VERIFY(backend.output().contains("sitio actualizado"));
+        QTRY_VERIFY(backend.output().contains("compilado"));
         QTRY_VERIFY(!backend.scriptRunning());
         QTRY_VERIFY(!window->property("dirty").toBool());
         QTRY_VERIFY(!discard->property("visible").toBool());
         auto *outputArea = item(window->contentItem(), "outputArea");
         QVERIFY(outputArea);
-        QTRY_VERIFY(outputArea->property("text").toString().contains("sitio actualizado"));
-
-        // The Avisos dialog edits avisos.txt, inserts a dated header and can
-        // regenerate the site with the repository's script.
-        auto *avisosButton = item(window->contentItem(), "avisosButton");
-        QVERIFY(avisosButton);
-        QTRY_VERIFY(avisosButton->property("visible").toBool());
-        QVERIFY(QMetaObject::invokeMethod(avisosButton, "clicked"));
-        auto *avisosDialog = window->findChild<QObject *>("avisosDialog");
-        QVERIFY(avisosDialog);
-        QTRY_VERIFY(avisosDialog->property("opened").toBool());
-        auto *avisosArea = avisosDialog->findChild<QObject *>("avisosArea");
-        auto *insertHeader = avisosDialog->findChild<QObject *>("insertAvisoHeaderButton");
-        QVERIFY(avisosArea && insertHeader);
-        QCOMPARE(avisosArea->property("text").toString(), oldAvisos);
-        QVERIFY(QMetaObject::invokeMethod(insertHeader, "clicked"));
-        QVERIFY(avisosArea->property("text").toString().startsWith("### ["));
-        QVERIFY(avisosArea->property("text").toString().contains(oldAvisos));
-        const QString newAvisos = "### [27/12/2026 10:00] Nuevo\n\nCuerpo\n";
-        avisosArea->setProperty("text", newAvisos);
-        auto *saveGenerate = avisosDialog->findChild<QObject *>("saveAndGenerateAvisosButton");
-        QVERIFY(saveGenerate);
-        QTRY_VERIFY(saveGenerate->property("visible").toBool());
-        QVERIFY(QMetaObject::invokeMethod(saveGenerate, "clicked"));
-        QTRY_VERIFY(!avisosDialog->property("visible").toBool());
-        QTRY_COMPARE(backend.readAvisos(), newAvisos);
-        QTRY_VERIFY(backend.output().contains("sitio actualizado"));
-        QTRY_VERIFY(!backend.scriptRunning());
+        QTRY_VERIFY(outputArea->property("text").toString().contains("compilado"));
 
         // Settings adjusts the editor font and guards a repository switch
         // while there are unsaved edits.
@@ -1771,7 +2007,6 @@ private slots:
         QTRY_COMPARE(backend.currentFile(), QString("README.md"));
         QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
         QTRY_VERIFY(!window->property("dirty").toBool());
-        QTRY_VERIFY(!avisosButton->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
@@ -2371,6 +2606,115 @@ private slots:
         QVERIFY(mergedText.contains("# Conflicto main"));
         QVERIFY(mergedText.contains("# Conflicto rama"));
         QVERIFY(!mergedText.contains("<<<<<<<"));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowConnectsGithubAndOpensProjects() {
+        QTemporaryDir dir, config, projects, sourceDir;
+        QVERIFY(QDir(sourceDir.path()).mkpath("demo"));
+        const QString sourceUrl = QUrl::fromLocalFile(makeRepo(sourceDir.path() + "/demo")).toString();
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard apiGuard("TALLER_GITHUB_API");
+        configGuard.set(config.path().toUtf8());
+        repoGuard.unset();
+        MockGithubServer mock;
+        apiGuard.set(mock.baseUrl().toUtf8());
+        const QJsonArray repos{githubRepoJson("demo", "Proyecto de ejemplo", sourceUrl),
+                               githubRepoJson("otro", "Otro proyecto", sourceUrl)};
+        mock.handler = [&](const QString &path, const QByteArray &) -> MockReply {
+            if (path.contains("/users/octocat/repos"))
+                return {200, QJsonDocument(repos).toJson(QJsonDocument::Compact)};
+            return {404, "{\"message\":\"Not Found\"}"};
+        };
+
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend;
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // Without a repository the welcome pane offers both ways in.
+        QVERIFY(!backend.repoValid());
+        QCOMPARE(window->title(), QString("Taller"));
+        auto *welcome = item(window->contentItem(), "welcomePane");
+        QVERIFY(welcome);
+        QTRY_VERIFY(welcome->isVisible());
+        auto *welcomeOpen = item(window->contentItem(), "welcomeOpenButton");
+        QVERIFY(welcomeOpen);
+
+        // The GitHub dialog connects a user, lists and filters their projects.
+        auto *githubButton = item(window->contentItem(), "githubButton");
+        QVERIFY(githubButton);
+        QVERIFY(QMetaObject::invokeMethod(githubButton, "clicked"));
+        auto *githubDialog = window->findChild<QObject *>("githubDialog");
+        QVERIFY(githubDialog);
+        QTRY_VERIFY(githubDialog->property("opened").toBool());
+        auto *userField = githubDialog->findChild<QObject *>("githubUserField");
+        auto *dirField = githubDialog->findChild<QObject *>("githubProjectsDirField");
+        auto *connectButton = githubDialog->findChild<QObject *>("githubConnectButton");
+        auto *filterField = githubDialog->findChild<QObject *>("githubFilterField");
+        QVERIFY(userField && dirField && connectButton && filterField);
+        userField->setProperty("text", "octocat");
+        dirField->setProperty("text", projects.path());
+        QVERIFY(QMetaObject::invokeMethod(connectButton, "clicked"));
+        QTRY_COMPARE(backend.githubRepos().size(), 2);
+        QTRY_VERIFY(!backend.githubLoading());
+        QCOMPARE(backend.projectsDir(), projects.path());
+        auto *dialogContent = githubDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(dialogContent);
+        auto *list = item(dialogContent, "githubList");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), 2);
+        auto *countLabel = item(dialogContent, "githubCountLabel");
+        QVERIFY(countLabel);
+        QTRY_COMPARE(countLabel->property("text").toString(), QString("2 projects"));
+
+        filterField->setProperty("text", "otro");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        filterField->setProperty("text", "zzz");
+        QTRY_COMPARE(list->property("count").toInt(), 0);
+        auto *statusLabel = item(dialogContent, "githubStatusLabel");
+        QVERIFY(statusLabel);
+        QTRY_VERIFY(statusLabel->isVisible());
+        QCOMPARE(statusLabel->property("text").toString(), QString("No repositories found."));
+        filterField->setProperty("text", "");
+        QTRY_COMPARE(list->property("count").toInt(), 2);
+
+        // Cloning from the list saves the project, opens it and closes the dialog.
+        auto *repoButton = item(list, "githubRepoButton");
+        QVERIFY(repoButton);
+        QTRY_VERIFY(repoButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(repoButton, "clicked"));
+        QTRY_VERIFY(!backend.cloning());
+        QTRY_VERIFY(backend.repoValid());
+        QTRY_COMPARE(backend.repoName(), QString("demo"));
+        QTRY_VERIFY(!githubDialog->property("visible").toBool());
+        QTRY_VERIFY(!welcome->isVisible());
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
+        QTRY_COMPARE(window->title(), QString("demo — Taller"));
+        QVERIFY(QFileInfo::exists(projects.path() + "/demo/.git"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

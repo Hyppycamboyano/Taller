@@ -1,19 +1,19 @@
 # Taller
 
-Panel de trabajo para preparar y publicar el repositorio `web-profesor` sin
-salir del escritorio: explorador y editor de archivos con resaltado de sintaxis,
+Panel de trabajo para tus proyectos locales y de GitHub sin salir del
+escritorio: explorador y editor de archivos con resaltado de sintaxis,
 búsqueda en todo el repositorio, vista dividida opcional, vista previa de
 Markdown, HTML, imágenes y PDF, estado, diff y conflictos de git, historial con
-detalle de commits, ejecución de scripts, edición de avisos, terminal y botones
-para abrir `opencode`.
+detalle de commits, ejecución de scripts, terminal y botones para abrir
+`opencode`.
 
 ![Taller con un repositorio de ejemplo abierto](docs/screenshot.png)
 
-La aplicación sigue en vivo el tema, el idioma y el tamaño de texto de Omarchy,
-y no guarda ni muestra datos reales del alumnado: trabaja con los archivos del
-repositorio local (por defecto `~/Projects/web-profesor`, o el que se indique con
-la variable `TALLER_REPO` o en **Ajustes**). Los datos reales siguen viviendo
-solo en la Raspberry Pi.
+La aplicación sigue en vivo el tema, el idioma y el tamaño de texto de Omarchy.
+Trabaja con archivos locales: al arrancar por primera vez no abre ningún
+repositorio y muestra una pantalla de bienvenida para abrir uno local o conectar
+una cuenta de GitHub. La ruta del repositorio se puede indicar en **Ajustes**,
+en el diálogo de **GitHub** o con la variable `TALLER_REPO`.
 
 ## Uso
 
@@ -23,6 +23,12 @@ solo en la Raspberry Pi.
   recuerda los últimos archivos abiertos. También puedes arrastrar archivos a
   la ventana o abrir imágenes y PDF externos con `taller archivo.pdf` o
   «Abrir con Taller».
+- **GitHub**: conecta un usuario de GitHub para listar todos sus proyectos
+  públicos. Si añades un token personal (se guarda en los ajustes de Taller y
+  nunca se muestra en la interfaz), también se incluyen los repositorios
+  privados a los que tenga acceso. Puedes filtrar por nombre, descripción o
+  lenguaje, abrir un proyecto ya clonado en la carpeta de proyectos (por
+  defecto `~/Projects`), clonar los que falten y abrir su página en GitHub.
 - **Editor**: resaltado de sintaxis, números de línea, deshacer/rehacer, buscar
   dentro del archivo (`Ctrl+F`) y tamaño de letra ajustable. Guarda con `Ctrl+S`
   de forma atómica; si cambias de archivo, de rama, de repositorio o ejecutas
@@ -47,8 +53,6 @@ solo en la Raspberry Pi.
   de rama y haz `fetch` desde el diálogo de ramas.
 - **Salida**: ejecuta los scripts del repositorio (`scripts/*.py` con Python y
   el resto con Bash), muestra su salida en directo y permite detenerlos.
-- **Avisos**: edita `avisos/avisos.txt`, inserta un encabezado con fecha y hora,
-  guarda y, si existe `scripts/generar-entregas.py`, actualiza el sitio.
 - **Imágenes y PDF**: se abren en una vista previa integrada con fondo de
   tablero, zoom (`Ctrl+=` / `Ctrl+-`), botón **Ajustar** y tamaño de la imagen.
   Los PDF se renderizan con `poppler` y tienen botones **Anterior** /
