@@ -19,7 +19,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("taller");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.4.0");
 
     // Matches the window to taller.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -46,6 +46,13 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    // `taller archivo.pdf` and "Open with Taller" pass the file to open.
+    const QStringList arguments = app.arguments();
+    if (arguments.size() > 1 && !arguments.at(1).startsWith('-')) {
+        const QString path = arguments.at(1);
+        QTimer::singleShot(0, &app, [&backend, path] { backend.openPath(path); });
+    }
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

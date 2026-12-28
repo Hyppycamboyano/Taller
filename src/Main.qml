@@ -30,6 +30,30 @@ ApplicationWindow {
                                           ? previewImage.displayScale : win.previewZoom
     // Unsaved means the editor text differs from what was last loaded or saved.
     property bool dirty: win.isEditable && editor.text !== backend.fileContent
+    readonly property bool isMarkup: win.isEditable && backend.markupKind !== ""
+    property bool showMarkupPreview: false
+    // Optional second editor pane; the single-file view is the default.
+    property bool splitView: false
+    property var altBackend: null
+    property bool altDirty: win.altBackend !== null
+                           && win.altBackend.currentFileKind === "text"
+                           && altEditor.text !== win.altBackend.fileContent
+    readonly property bool anyDirty: win.dirty || win.altDirty
+    property string activePane: "main"
+    property string altPendingFile: ""
+    property bool suppressDraft: false
+    property bool suppressAltDraft: false
+    // Draft recovery prompt state.
+    property string draftPath: ""
+    property bool draftIsAlt: false
+    property string draftText: ""
+    property string draftCheckedFor: ""
+    property string conflictTarget: ""
+    // Side-by-side diff preference.
+    property bool diffSideBySide: false
+    // Quick-open palette state.
+    property var quickOpenRows: []
+    property int quickOpenIndex: 0
     property bool previewFit: true
     property real previewZoom: 1.0
     property string pendingFile: ""
@@ -134,16 +158,152 @@ ApplicationWindow {
         }
     }
 
+    function pickAltFile() {
+        var files = backend.files
+        var recent = backend.recentFiles
+        for (let i = 0; i < recent.length; ++i) {
+            if (recent[i] !== backend.currentFile && files.indexOf(recent[i]) >= 0)
+                return recent[i]
+        }
+        for (let j = 0; j < files.length; ++j) {
+            if (files[j] !== backend.currentFile)
+                return files[j]
+        }
+        return backend.currentFile
+    }
+
+    function syncAltText() {
+        if (win.altBackend === null || !altEditor)
+            return
+        if (altEditor.text !== win.altBackend.fileContent) {
+            win.suppressAltDraft = true
+            altEditor.text = win.altBackend.fileContent
+            win.suppressAltDraft = false
+        }
+        win.checkAltDraft()
+    }
+
+    function checkAltDraft() {
+        if (win.altBackend === null || win.altBackend.currentFileKind !== "text"
+                || win.altBackend.currentFile === "" || win.altBackend.externalFile)
+            return
+        const path = win.altBackend.currentFile
+        if (win.altBackend.hasDraft(path)) {
+            const draft = win.altBackend.draftFor(path)
+            if (draft === win.altBackend.fileContent) {
+                win.altBackend.discardDraft(path)
+                return
+            }
+            win.draftPath = path
+            win.draftText = draft
+            win.draftIsAlt = true
+            draftDialog.open()
+        }
+    }
+
+    function openAltDefaultFile() {
+        if (win.altBackend === null)
+            return
+        var path = win.pickAltFile()
+        if (path !== "" && path !== win.altBackend.currentFile) {
+            win.altBackend.openFile(path)
+            win.syncAltText()
+        }
+    }
+
+    function enableSplitView() {
+        win.splitView = true
+        if (win.altBackend === null) {
+            win.altBackend = backend.createSecondary()
+            win.openAltDefaultFile()
+        } else if (win.altBackend.currentFile === "") {
+            win.openAltDefaultFile()
+        }
+        win.activePane = "alt"
+        Qt.callLater(function () {
+            if (altEditor)
+                altEditor.forceActiveFocus()
+        })
+    }
+
+    function toggleSplitView() {
+        if (!win.splitView) {
+            win.enableSplitView()
+        } else {
+            win.splitView = false
+            win.activePane = "main"
+            editor.forceActiveFocus()
+        }
+    }
+
+    function selectAltFile(path) {
+        if (win.altBackend === null || path === "")
+            return
+        if (path === win.altBackend.currentFile)
+            return
+        if (win.altDirty) {
+            win.altPendingFile = path
+            altDiscardDialog.open()
+        } else {
+            win.altBackend.openFile(path)
+            win.syncAltText()
+        }
+    }
+
+    function openInActivePane(path) {
+        if (win.splitView && win.activePane === "alt" && win.altBackend !== null) {
+            if (path === win.altBackend.currentFile)
+                return
+            win.selectAltFile(path)
+        } else {
+            win.selectFile(path)
+        }
+    }
+
+    function saveAltCurrent() {
+        if (win.altBackend !== null && win.altDirty && win.altBackend.currentFileKind === "text"
+                && win.altBackend.currentFile !== "")
+            win.altBackend.saveFile(altEditor.text)
+    }
+
     function saveCurrent() {
+        if (win.splitView && win.activePane === "alt" && win.altBackend !== null) {
+            win.saveAltCurrent()
+            return
+        }
         if (win.dirty && win.isEditable && backend.currentFile !== "")
             backend.saveFile(editor.text)
     }
 
+    function resetAltEditorToDisk() {
+        if (win.altBackend !== null && altEditor.text !== win.altBackend.fileContent) {
+            win.suppressAltDraft = true
+            altEditor.text = win.altBackend.fileContent
+            win.suppressAltDraft = false
+        }
+    }
+
     function requestQuit() {
-        if (win.dirty)
+        if (win.anyDirty) {
+            win.storeDrafts()
             quitDialog.open()
-        else
+        } else {
             Qt.quit()
+        }
+    }
+
+    function storeDrafts() {
+        if (win.dirty && backend.currentFile !== "" && !backend.externalFile)
+            backend.saveDraft(backend.currentFile, editor.text)
+        if (win.altDirty && win.altBackend !== null && win.altBackend.currentFile !== "")
+            win.altBackend.saveDraft(win.altBackend.currentFile, altEditor.text)
+    }
+
+    function discardAllDrafts() {
+        if (backend.currentFile !== "")
+            backend.discardDraft(backend.currentFile)
+        if (win.altBackend !== null && win.altBackend.currentFile !== "")
+            win.altBackend.discardDraft(win.altBackend.currentFile)
     }
 
     function saveGeometry() {
@@ -153,7 +313,9 @@ ApplicationWindow {
             windowX: win.x,
             windowY: win.y,
             sidebarWidth: sidebarPane.width > 0 ? sidebarPane.width : win.sidebarPreferred,
-            changesHeight: dockPane.height > 0 ? dockPane.height : win.dockPreferred
+            changesHeight: dockPane.height > 0 ? dockPane.height : win.dockPreferred,
+            splitView: win.splitView,
+            diffSideBySide: win.diffSideBySide
         })
     }
 
@@ -373,14 +535,31 @@ ApplicationWindow {
     }
 
     function resetEditorToDisk() {
+        win.suppressDraft = true
         if (editor.text !== backend.fileContent)
             editor.text = backend.fileContent
+        win.suppressDraft = false
     }
 
     // --------------------------------------------------------------- find bar
 
+    function activeEditor() {
+        return win.splitView && win.activePane === "alt" && win.altBackend !== null
+                && win.altBackend.currentFileKind === "text" ? altEditor : editor
+    }
+
+    function activeFlick() {
+        return win.activeEditor() === altEditor ? altEditorFlick : editorFlick
+    }
+
+    function activeEditable() {
+        if (win.splitView && win.activePane === "alt" && win.altBackend !== null)
+            return win.altBackend.currentFileKind === "text"
+        return win.isEditable
+    }
+
     function openFind() {
-        if (!win.isEditable)
+        if (!win.activeEditable())
             return
         win.findVisible = true
         findField.forceActiveFocus()
@@ -392,12 +571,13 @@ ApplicationWindow {
         win.findVisible = false
         win.findPositions = []
         win.findPos = 0
-        editor.forceActiveFocus()
+        win.activeEditor().forceActiveFocus()
     }
 
     function updateFind(reset) {
+        var ed = win.activeEditor()
         var needle = findField.text
-        var text = editor.text
+        var text = ed.text
         var positions = []
         if (needle.length > 0) {
             const hay = matchCaseBox.checked ? text : text.toLowerCase()
@@ -417,7 +597,7 @@ ApplicationWindow {
             return
         }
         if (reset) {
-            const start = editor.cursorPosition
+            const start = ed.cursorPosition
             let idx = 0
             for (let i = 0; i < positions.length; ++i) {
                 if (positions[i] >= start) {
@@ -436,7 +616,7 @@ ApplicationWindow {
         if (win.findPositions.length === 0 || findField.text.length === 0)
             return
         var at = win.findPositions[win.findPos]
-        editor.select(at, at + findField.text.length)
+        win.activeEditor().select(at, at + findField.text.length)
         Qt.callLater(win.ensureEditorCursorVisible)
     }
 
@@ -457,8 +637,9 @@ ApplicationWindow {
     }
 
     function ensureEditorCursorVisible() {
-        var flick = editorFlick
-        var r = editor.cursorRectangle
+        var flick = win.activeFlick()
+        var ed = win.activeEditor()
+        var r = ed.cursorRectangle
         if (r.y < flick.contentY + 8)
             flick.contentY = Math.max(0, r.y - 8)
         else if (r.y + r.height > flick.contentY + flick.height - 8)
@@ -479,6 +660,16 @@ ApplicationWindow {
         return out
     }
 
+    function altLineNumbersText() {
+        if (win.altBackend === null || win.altBackend.currentFileKind !== "text")
+            return ""
+        var count = Math.max(1, altEditor.lineCount)
+        var out = ""
+        for (let i = 1; i <= count; ++i)
+            out += i + (i < count ? "\n" : "")
+        return out
+    }
+
     function previewCurrent() {
         if (backend.currentFile !== "")
             backend.openInBrowser("")
@@ -492,6 +683,242 @@ ApplicationWindow {
         const current = win.previewFit ? previewImage.fitScale : win.previewZoom
         win.previewFit = false
         win.previewZoom = Math.min(4, Math.max(0.25, current + direction * 0.25))
+    }
+
+    // -------------------------------------------------------------- markup
+
+    function markupHtml() {
+        if (!win.isMarkup)
+            return ""
+        var source = (editor.text !== backend.fileContent) ? editor.text : backend.fileContent
+        return backend.renderMarkup(source, backend.markupKind)
+    }
+
+    // -------------------------------------------------------------- drafts
+
+    function onEditorTextChanged() {
+        if (win.suppressDraft)
+            return
+        if (win.dirty && backend.currentFile !== "" && !backend.externalFile) {
+            win.draftCheckedFor = backend.currentFile
+            draftTimer.restart()
+        } else if (!win.dirty && backend.currentFile !== "" && !backend.externalFile
+                   && win.draftCheckedFor === backend.currentFile && !draftDialog.opened) {
+            if (backend.hasDraft(backend.currentFile))
+                backend.discardDraft(backend.currentFile)
+        }
+    }
+
+    function onAltEditorTextChanged() {
+        if (win.suppressAltDraft || win.altBackend === null)
+            return
+        if (win.altDirty && win.altBackend.currentFile !== "")
+            altDraftTimer.restart()
+    }
+
+    function checkDraftFor(path) {
+        if (path === "" || path !== backend.currentFile || win.isPreview || backend.externalFile)
+            return
+        if (win.draftCheckedFor === path)
+            return
+        win.draftCheckedFor = path
+        if (!backend.hasDraft(path))
+            return
+        var draft = backend.draftFor(path)
+        if (draft === backend.fileContent) {
+            backend.discardDraft(path)
+            return
+        }
+        win.draftPath = path
+        win.draftText = draft
+        win.draftIsAlt = false
+        draftDialog.open()
+    }
+
+    function restoreDraft() {
+        if (win.draftIsAlt && win.altBackend !== null && win.draftPath !== ""
+                && win.draftPath === win.altBackend.currentFile) {
+            win.suppressAltDraft = true
+            altEditor.text = win.draftText
+            win.suppressAltDraft = false
+            altDraftTimer.restart()
+        } else if (win.draftPath !== "" && win.draftPath === backend.currentFile) {
+            win.suppressDraft = true
+            editor.text = win.draftText
+            win.suppressDraft = false
+            win.draftCheckedFor = win.draftPath
+            draftTimer.restart()
+        }
+        win.draftIsAlt = false
+        draftDialog.close()
+    }
+
+    function discardRecoveredDraft() {
+        if (win.draftPath !== "") {
+            if (win.draftIsAlt && win.altBackend !== null)
+                win.altBackend.discardDraft(win.draftPath)
+            else
+                backend.discardDraft(win.draftPath)
+        }
+        win.draftIsAlt = false
+        draftDialog.close()
+    }
+
+    // ---------------------------------------------------------- quick open
+
+    function updateQuickOpen() {
+        var query = quickOpenField.text.trim().toLowerCase()
+        var files = backend.files
+        var rows = []
+        for (let i = 0; i < files.length && rows.length < 100; ++i) {
+            if (query === "" || files[i].toLowerCase().indexOf(query) >= 0)
+                rows.push(files[i])
+        }
+        win.quickOpenRows = rows
+        if (rows.length === 0)
+            win.quickOpenIndex = 0
+        else if (win.quickOpenIndex >= rows.length)
+            win.quickOpenIndex = rows.length - 1
+        if (quickOpenList)
+            quickOpenList.currentIndex = win.quickOpenIndex
+    }
+
+    function openQuickOpen() {
+        win.quickOpenIndex = 0
+        quickOpenField.text = ""
+        win.updateQuickOpen()
+        quickOpenPalette.open()
+        Qt.callLater(function () {
+            quickOpenField.forceActiveFocus()
+            quickOpenField.selectAll()
+        })
+    }
+
+    function moveQuickOpen(delta) {
+        if (win.quickOpenRows.length === 0)
+            return
+        win.quickOpenIndex = Math.min(win.quickOpenRows.length - 1,
+                                      Math.max(0, win.quickOpenIndex + delta))
+        if (quickOpenList)
+            quickOpenList.positionViewAtIndex(win.quickOpenIndex, ListView.Contain)
+    }
+
+    function openQuickOpenSelection() {
+        if (win.quickOpenIndex < 0 || win.quickOpenIndex >= win.quickOpenRows.length)
+            return
+        var path = win.quickOpenRows[win.quickOpenIndex]
+        quickOpenPalette.close()
+        win.openInActivePane(path)
+    }
+
+    // --------------------------------------------------------- repo search
+
+    function openRepoSearch() {
+        repoSearchField.text = ""
+        backend.searchRepository("", false)
+        repoSearchDialog.open()
+        Qt.callLater(function () {
+            repoSearchField.forceActiveFocus()
+            repoSearchField.selectAll()
+        })
+    }
+
+    function runRepoSearch() {
+        backend.searchRepository(repoSearchField.text, repoMatchCaseBox.checked)
+    }
+
+    function openSearchResult(path, line, query) {
+        repoSearchDialog.close()
+        win.openInActivePane(path)
+        const term = query === undefined ? "" : String(query)
+        Qt.callLater(function () {
+            var ed = win.activeEditor()
+            if (!ed || ed.text === undefined)
+                return
+            const lines = ed.text.split("\n")
+            let pos = 0
+            for (let i = 1; i < line && i <= lines.length; ++i)
+                pos += lines[i - 1].length + 1
+            const text = line >= 1 && line <= lines.length ? lines[line - 1] : ""
+            let start = 0
+            let length = text.length
+            if (term !== "") {
+                let at = text.indexOf(term)
+                if (at < 0)
+                    at = text.toLowerCase().indexOf(term.toLowerCase())
+                if (at >= 0) {
+                    start = at
+                    length = term.length
+                }
+            }
+            ed.cursorPosition = pos + start
+            ed.select(pos + start, pos + start + length)
+            ed.forceActiveFocus()
+            win.ensureEditorCursorVisible()
+        })
+    }
+
+    // ------------------------------------------------------------ conflicts
+
+    function openConflict(path) {
+        if (path === "")
+            return
+        win.conflictTarget = path
+        conflictDialog.open()
+    }
+
+    function resolveOpenConflict(strategy) {
+        var path = win.conflictTarget
+        conflictDialog.close()
+        if (path !== "")
+            backend.resolveConflict(path, strategy)
+    }
+
+    // --------------------------------------------------------------- diff
+
+    function padLine(number, width) {
+        var value = number > 0 ? String(number) : ""
+        while (value.length < width)
+            value = " " + value
+        return value
+    }
+
+    function diffLineNumbersText() {
+        const rows = backend.diffLines
+        let maxLine = 1
+        for (let k = 0; k < rows.length; ++k)
+            maxLine = Math.max(maxLine, rows[k].oldLine || 0, rows[k].newLine || 0)
+        const width = String(maxLine).length
+        const out = []
+        for (let i = 0; i < rows.length; ++i) {
+            const row = rows[i]
+            if (row.kind === "header" || row.kind === "hunk")
+                out.push(win.padLine(0, width) + " " + win.padLine(0, width))
+            else
+                out.push(win.padLine(row.oldLine, width) + " " + win.padLine(row.newLine, width))
+        }
+        return out.join("\n")
+    }
+
+    function tinted(color, alpha) {
+        return Qt.rgba(color.r, color.g, color.b, alpha)
+    }
+
+    function currentPdfMatchText() {
+        if (backend.pdfMatchIndex < 0 || backend.pdfMatchIndex >= backend.pdfMatches.length)
+            return ""
+        var item = backend.pdfMatches[backend.pdfMatchIndex]
+        return item && item.snippet !== undefined ? item.snippet : ""
+    }
+
+    function pdfMatchCountText() {
+        if (pdfSearchField.text.trim() === "")
+            return ""
+        if (backend.pdfSearching)
+            return qsTr("Searching…")
+        if (backend.pdfMatches.length === 0)
+            return qsTr("No matches")
+        return qsTr("%1 / %2").arg(backend.pdfMatchIndex + 1).arg(backend.pdfMatches.length)
     }
 
     // ------------------------------------------------------------- dialogs
@@ -527,6 +954,34 @@ ApplicationWindow {
     function openBranches() {
         newBranchField.text = ""
         branchDialog.open()
+    }
+
+    function openAmendDialog() {
+        amendField.text = backend.commits.length > 0
+                ? String(backend.commits[0].subject || "") : ""
+        amendDialog.open()
+        Qt.callLater(function () {
+            amendField.forceActiveFocus()
+            amendField.selectAll()
+        })
+    }
+
+    function handleDroppedUrl(url) {
+        var raw = String(url)
+        if (raw.indexOf("file://") === 0) {
+            let path = decodeURIComponent(raw.substring(7))
+            const repo = String(backend.repoPath)
+            if (repo !== "" && path.indexOf(repo + "/") === 0) {
+                win.openInActivePane(path.substring(repo.length + 1))
+                return
+            }
+            // The host part of file://localhost/... is empty on local drops.
+            if (path.indexOf("/") !== 0 && path.indexOf("localhost/") === 0)
+                path = path.substring(9)
+            backend.openPath(path)
+        } else {
+            backend.openPath(raw)
+        }
     }
 
     function openAvisosDialog() {
@@ -578,7 +1033,8 @@ ApplicationWindow {
 
     onClosing: function (close) {
         win.saveGeometry()
-        if (win.dirty && !win.quitApproved) {
+        if (win.anyDirty && !win.quitApproved) {
+            win.storeDrafts()
             close.accepted = false
             quitDialog.open()
         }
@@ -596,8 +1052,11 @@ ApplicationWindow {
         }
         win.sidebarPreferred = Number(ui.sidebarWidth) > 0 ? Number(ui.sidebarWidth) : 280
         win.dockPreferred = Number(ui.changesHeight) > 0 ? Number(ui.changesHeight) : 250
+        win.diffSideBySide = String(ui.diffSideBySide) === "true"
         win.rebuildFileRows()
         win.openDefaultFile()
+        if (String(ui.splitView) === "true")
+            win.enableSplitView()
     }
 
     Connections {
@@ -606,11 +1065,20 @@ ApplicationWindow {
         function onFilesChanged() {
             win.openDefaultFile()
             win.rebuildFileRows()
+            if (win.splitView && win.altBackend !== null && win.altBackend.currentFile === "")
+                win.openAltDefaultFile()
         }
 
         function onFileContentChanged() {
-            if (editor.text !== backend.fileContent)
+            if (editor.text !== backend.fileContent) {
+                win.suppressDraft = true
                 editor.text = backend.fileContent
+                win.suppressDraft = false
+            }
+            if (backend.currentFile !== "" && !win.isPreview) {
+                const path = backend.currentFile
+                Qt.callLater(function () { win.checkDraftFor(path) })
+            }
         }
 
         function onCurrentFileChanged() {
@@ -623,16 +1091,41 @@ ApplicationWindow {
             } else if (win.findVisible) {
                 win.updateFind(true)
             }
+            win.showMarkupPreview = false
+            win.draftCheckedFor = ""
+            win.draftPath = ""
+            if (pdfSearchField.text !== "") {
+                pdfSearchTimer.stop()
+                pdfSearchField.text = ""
+            }
             win.previewFit = true
             win.previewZoom = 1.0
             if (win.fileFilter.trim() === "")
                 win.expandAncestors(backend.currentFile)
         }
 
+        function onDiskChangedChanged() {
+            if (!backend.diskChanged)
+                return
+            if (!backend.diskMissing && !win.dirty) {
+                win.suppressDraft = true
+                backend.reloadCurrent()
+                win.suppressDraft = false
+            }
+        }
+
+        function onChangesChanged() {
+            if (backend.conflictPaths.length > 0 || backend.mergeInProgress)
+                win.dockTab = 0
+        }
+
         function onRepoChanged() {
             searchField.text = ""
             win.expandedDirs = ({})
             win.rebuildFileRows()
+            win.altPendingFile = ""
+            if (win.altBackend !== null)
+                win.altBackend.setRepoPath(backend.repoPath)
         }
 
         function onOperationFinished(operation, ok) {
@@ -653,6 +1146,42 @@ ApplicationWindow {
         }
     }
 
+    Connections {
+        target: win.altBackend
+
+        function onFileContentChanged() {
+            if (win.altBackend === null)
+                return
+            if (altEditor.text !== win.altBackend.fileContent) {
+                win.suppressAltDraft = true
+                altEditor.text = win.altBackend.fileContent
+                win.suppressAltDraft = false
+            }
+        }
+
+        function onCurrentFileChanged() {
+            if (win.altBackend !== null && win.altBackend.currentFileKind !== "text"
+                    && win.splitView && win.activePane === "alt")
+                win.activePane = "main"
+        }
+
+        function onDiskChangedChanged() {
+            if (win.altBackend === null || !win.altBackend.diskChanged)
+                return
+            if (!win.altBackend.diskMissing && !win.altDirty) {
+                win.suppressAltDraft = true
+                win.altBackend.reloadCurrent()
+                win.suppressAltDraft = false
+            }
+        }
+
+        function onFilesChanged() {
+            if (win.altBackend !== null && win.altBackend.currentFile === ""
+                    && win.altBackend.repoPath === backend.repoPath)
+                win.openAltDefaultFile()
+        }
+    }
+
     // This is an app you type into most of the time, so shortcuts live on Ctrl
     // and F1 instead of bare letters.
     Shortcut { sequences: [StandardKey.Save]; onActivated: win.saveCurrent() }
@@ -662,8 +1191,15 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openAgentWithFile() }
     Shortcut { sequence: "Ctrl+Shift+T"; onActivated: backend.openTerminal() }
     Shortcut { sequence: "Ctrl+F"; onActivated: win.openFind() }
+    Shortcut { sequence: "Ctrl+P"; onActivated: win.openQuickOpen() }
+    Shortcut { sequence: "Ctrl+Shift+F"; onActivated: win.openRepoSearch() }
     Shortcut { sequence: "Ctrl+N"; onActivated: win.openNewFileDialog() }
     Shortcut { sequence: "Ctrl+,"; onActivated: win.openSettings() }
+    Shortcut { objectName: "splitShortcut"; sequence: "Ctrl+\\"; onActivated: win.toggleSplitView() }
+    Shortcut {
+        sequence: "Ctrl+Shift+V"
+        onActivated: if (win.isMarkup) win.showMarkupPreview = !win.showMarkupPreview
+    }
     Shortcut {
         sequence: "Ctrl+="
         onActivated: if (win.isPreview) win.changePreviewZoom(1); else win.adjustFont(1)
@@ -685,6 +1221,33 @@ ApplicationWindow {
     Shortcut { sequence: "F5"; onActivated: win.previewCurrent() }
     Shortcut { sequence: "F1"; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Ctrl+?"; onActivated: help.opened ? help.close() : help.open() }
+
+    Timer {
+        id: draftTimer
+        interval: 700
+        onTriggered: {
+            if (win.dirty && backend.currentFile !== "" && !backend.externalFile)
+                backend.saveDraft(backend.currentFile, editor.text)
+        }
+    }
+    Timer {
+        id: altDraftTimer
+        interval: 700
+        onTriggered: {
+            if (win.altDirty && win.altBackend !== null && win.altBackend.currentFile !== "")
+                win.altBackend.saveDraft(win.altBackend.currentFile, altEditor.text)
+        }
+    }
+    Timer {
+        id: pdfSearchTimer
+        interval: 300
+        onTriggered: backend.searchPdf(pdfSearchField.text)
+    }
+    Timer {
+        id: repoSearchTimer
+        interval: 250
+        onTriggered: win.runRepoSearch()
+    }
 
     Item {
         anchors.fill: parent
@@ -864,7 +1427,7 @@ ApplicationWindow {
                                         delegate: MenuItem {
                                             required property string modelData
                                             text: modelData
-                                            onTriggered: win.selectFile(modelData)
+                                            onTriggered: win.openInActivePane(modelData)
                                         }
                                     }
                                 }
@@ -966,7 +1529,7 @@ ApplicationWindow {
                                         } else if (fileRow.modelData.isDir) {
                                             win.toggleFolder(fileRow.modelData.path)
                                         } else {
-                                            win.selectFile(fileRow.modelData.path)
+                                            win.openInActivePane(fileRow.modelData.path)
                                         }
                                     }
                                 }
@@ -1086,6 +1649,26 @@ ApplicationWindow {
                                     ToolTip.text: qsTr("Open opencode with the current file as context (Ctrl+Shift+O)")
                                 }
                                 CompactButton {
+                                    objectName: "markupPreviewButton"
+                                    visible: win.isMarkup
+                                    text: win.showMarkupPreview
+                                          ? qsTr("Source")
+                                          : (backend.markupKind === "markdown"
+                                             ? qsTr("Render Markdown") : qsTr("Render HTML"))
+                                    font.pixelSize: theme.textSize
+                                    onClicked: win.showMarkupPreview = !win.showMarkupPreview
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Show the rendered preview inside Taller (Ctrl+Shift+V)")
+                                }
+                                CompactButton {
+                                    objectName: "splitViewButton"
+                                    text: win.splitView ? qsTr("Single view") : qsTr("Split view")
+                                    font.pixelSize: theme.textSize
+                                    onClicked: win.toggleSplitView()
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Switch between one editor and two side-by-side files (Ctrl+\\)")
+                                }
+                                CompactButton {
                                     id: fileActionsButton
                                     objectName: "fileActionsButton"
                                     text: qsTr("File") + " ▾"
@@ -1199,10 +1782,63 @@ ApplicationWindow {
                             }
                         }
 
+                        RowLayout {
+                            id: editorRow
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            spacing: 0
+
+                            ColumnLayout {
+                                id: mainEditorPane
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                spacing: 0
+
+                        Rectangle {
+                            id: diskBanner
+                            objectName: "diskBanner"
+                            visible: backend.diskChanged
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: visible ? 40 : 0
+                            color: win.tinted(theme.colors.orange || theme.accent, 0.18)
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                spacing: 6
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    font.pixelSize: theme.textSize
+                                    text: backend.diskMissing
+                                          ? qsTr("This file was deleted on disk.")
+                                          : (win.dirty
+                                             ? qsTr("This file changed on disk. Your local edits were kept.")
+                                             : qsTr("This file changed on disk."))
+                                }
+                                CompactButton {
+                                    objectName: "diskReloadButton"
+                                    text: qsTr("Reload")
+                                    onClicked: {
+                                        backend.reloadCurrent()
+                                        backend.dismissDiskChange()
+                                    }
+                                }
+                                CompactButton {
+                                    objectName: "diskKeepButton"
+                                    visible: win.dirty
+                                    text: qsTr("Keep my changes")
+                                    onClicked: backend.dismissDiskChange()
+                                }
+                            }
+                        }
+
                         // Editor with a fixed gutter of line numbers; the code
                         // scrolls horizontally and the gutter follows vertical scroll.
                         Rectangle {
-                            visible: !win.isPreview
+                            visible: !win.isPreview && !win.showMarkupPreview
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             color: theme.colors.darker_background || theme.background
@@ -1288,6 +1924,8 @@ ApplicationWindow {
                                     topPadding: 12
                                     bottomPadding: 12
                                     background: Rectangle { color: "transparent" }
+                                    onActiveFocusChanged: if (activeFocus) win.activePane = "main"
+                                    onTextChanged: win.onEditorTextChanged()
                                     onCursorRectangleChanged: if (activeFocus) win.ensureEditorCursorVisible()
                                     Keys.onTabPressed: function (event) {
                                         editor.insert(editor.cursorPosition, "    ")
@@ -1304,6 +1942,44 @@ ApplicationWindow {
                                         language: backend.currentFile !== ""
                                                   ? backend.languageFor(backend.currentFile) : "text"
                                         colors: win.highlightColors
+                                    }
+                                }
+                            }
+                        }
+
+                        // In-app rendered preview for Markdown and HTML files.
+                        Rectangle {
+                            id: markupPane
+                            objectName: "markupPane"
+                            visible: win.showMarkupPreview && win.isMarkup
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: theme.colors.darker_background || theme.background
+                            clip: true
+
+                            ScrollView {
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                clip: true
+
+                                TextArea {
+                                    id: markupArea
+                                    objectName: "markupArea"
+                                    readOnly: true
+                                    textFormat: TextEdit.RichText
+                                    wrapMode: TextEdit.Wrap
+                                    text: win.markupHtml()
+                                    font.pixelSize: theme.textSize + 2
+                                    color: theme.foreground
+                                    selectionColor: theme.accent
+                                    selectedTextColor: theme.accentForeground
+                                    leftPadding: 16
+                                    rightPadding: 16
+                                    topPadding: 12
+                                    bottomPadding: 12
+                                    background: Rectangle {
+                                        color: theme.background
+                                        radius: Math.min(4, theme.radius)
                                     }
                                 }
                             }
@@ -1409,6 +2085,104 @@ ApplicationWindow {
                                             ToolTip.visible: hovered
                                             ToolTip.text: qsTr("Zoom in (Ctrl+=)")
                                         }
+                                        CompactButton {
+                                            objectName: "pdfRotateButton"
+                                            visible: win.isPdfPreview
+                                            text: qsTr("Rotate")
+                                            font.pixelSize: theme.textSize
+                                            enabled: previewImage.status === Image.Ready && !backend.pdfLoading
+                                            onClicked: backend.rotatePdfPage()
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Rotate the page 90 degrees")
+                                        }
+                                        CompactButton {
+                                            objectName: "pdfCopyButton"
+                                            visible: win.isPdfPreview
+                                            text: qsTr("Copy text")
+                                            font.pixelSize: theme.textSize
+                                            enabled: !backend.pdfLoading && backend.pdfPageCount > 0
+                                            onClicked: backend.copyPdfPageText()
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Copy the text of the current page")
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: win.isPdfPreview
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: visible ? 42 : 0
+                                    color: theme.colors.lighter_background || theme.background
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12
+                                        anchors.rightMargin: 12
+                                        anchors.topMargin: 4
+                                        anchors.bottomMargin: 4
+                                        spacing: 6
+
+                                        TextField {
+                                            id: pdfSearchField
+                                            objectName: "pdfSearchField"
+                                            Layout.preferredWidth: 220
+                                            placeholderText: qsTr("Search in the PDF")
+                                            selectByMouse: true
+                                            font.pixelSize: theme.textSize + 1
+                                            Material.roundedScale: theme.radius
+                                            onTextChanged: {
+                                                pdfSearchTimer.stop()
+                                                if (text.length === 0)
+                                                    backend.searchPdf("")
+                                                else
+                                                    pdfSearchTimer.restart()
+                                            }
+                                            onAccepted: {
+                                                pdfSearchTimer.stop()
+                                                backend.searchPdf(text)
+                                            }
+                                            Keys.onEscapePressed: {
+                                                text = ""
+                                                backend.searchPdf("")
+                                            }
+                                        }
+                                        CompactButton {
+                                            objectName: "pdfPrevMatchButton"
+                                            text: qsTr("Previous")
+                                            font.pixelSize: theme.textSize
+                                            enabled: backend.pdfMatches.length > 0 && backend.pdfMatchIndex > 0
+                                            onClicked: backend.selectPdfMatch(backend.pdfMatchIndex - 1)
+                                        }
+                                        Label {
+                                            objectName: "pdfMatchLabel"
+                                            Layout.preferredWidth: 74
+                                            horizontalAlignment: Text.AlignHCenter
+                                            visible: pdfSearchField.text.trim() !== ""
+                                            text: win.pdfMatchCountText()
+                                            font.pixelSize: theme.textSize
+                                            color: (backend.pdfMatches.length === 0 && !backend.pdfSearching
+                                                    && pdfSearchField.text.trim() !== "")
+                                                   ? (theme.colors.red || theme.accent)
+                                                   : (theme.colors.muted || theme.foreground)
+                                        }
+                                        CompactButton {
+                                            objectName: "pdfNextMatchButton"
+                                            text: qsTr("Next")
+                                            font.pixelSize: theme.textSize
+                                            enabled: backend.pdfMatches.length > 0
+                                                     && backend.pdfMatchIndex + 1 < backend.pdfMatches.length
+                                            onClicked: backend.selectPdfMatch(backend.pdfMatchIndex + 1)
+                                        }
+                                        Label {
+                                            objectName: "pdfMatchSnippet"
+                                            Layout.fillWidth: true
+                                            visible: pdfSearchField.text.trim() !== ""
+                                            text: win.currentPdfMatchText()
+                                            elide: Text.ElideRight
+                                            font.family: "monospace"
+                                            font.pixelSize: theme.textSize
+                                            color: theme.colors.muted || theme.foreground
+                                        }
                                     }
                                 }
 
@@ -1478,8 +2252,8 @@ ApplicationWindow {
                                         objectName: "previewFlick"
                                         anchors.fill: parent
                                         clip: true
-                                        contentWidth: Math.max(width, previewImage.width + 48)
-                                        contentHeight: Math.max(height, previewImage.height + 48)
+                                        contentWidth: Math.max(width, previewImage.boxWidth + 48)
+                                        contentHeight: Math.max(height, previewImage.boxHeight + 48)
                                         boundsBehavior: Flickable.StopAtBounds
                                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                                         ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -1487,8 +2261,12 @@ ApplicationWindow {
                                         Image {
                                             id: previewImage
                                             objectName: "previewImage"
-                                            x: Math.max(24, (previewFlick.width - width) / 2)
-                                            y: Math.max(24, (previewFlick.height - height) / 2)
+                                            readonly property bool sideways: win.isPdfPreview
+                                                                             && (Math.round(backend.pdfRotation / 90) % 2 !== 0)
+                                            readonly property real boxWidth: sideways ? height : width
+                                            readonly property real boxHeight: sideways ? width : height
+                                            x: Math.max(24, (previewFlick.width - boxWidth) / 2) + (boxWidth - width) / 2
+                                            y: Math.max(24, (previewFlick.height - boxHeight) / 2) + (boxHeight - height) / 2
                                             source: win.isImagePreview
                                                     ? backend.currentFileUrl + "?v=" + backend.fileRevision
                                                     : (win.isPdfPreview ? backend.pdfImageUrl : "")
@@ -1496,6 +2274,8 @@ ApplicationWindow {
                                             asynchronous: true
                                             smooth: true
                                             fillMode: Image.PreserveAspectFit
+                                            rotation: win.isPdfPreview ? backend.pdfRotation : 0
+                                            transformOrigin: Item.Center
                                             readonly property real fitScale: Math.min(
                                                 1.0,
                                                 Math.max(0.05, (previewFlick.width - 48) / Math.max(1, sourceSize.width)),
@@ -1503,6 +2283,306 @@ ApplicationWindow {
                                             readonly property real displayScale: win.previewFit ? fitScale : win.previewZoom
                                             width: Math.max(1, sourceSize.width * displayScale)
                                             height: Math.max(1, sourceSize.height * displayScale)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                            }
+
+                            // Optional second editor pane for the split view.
+                            Rectangle {
+                                id: altPane
+                                objectName: "altPane"
+                                visible: win.splitView
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                color: theme.colors.darker_background || theme.background
+                                clip: true
+
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    spacing: 0
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 44
+                                        color: theme.colors.lighter_background || theme.background
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 10
+                                            spacing: 4
+
+                                            Label {
+                                                objectName: "altFileTitle"
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 40
+                                                text: win.altBackend !== null && win.altBackend.currentFile !== ""
+                                                      ? win.altBackend.currentFile : qsTr("No file open")
+                                                elide: Text.ElideMiddle
+                                                font.bold: true
+                                            }
+                                            Label {
+                                                objectName: "altDirtyLabel"
+                                                visible: win.altDirty
+                                                text: qsTr("Unsaved")
+                                                color: theme.colors.red || theme.accent
+                                                font.bold: true
+                                                font.pixelSize: theme.textSize
+                                            }
+                                            CompactButton {
+                                                objectName: "altChooseButton"
+                                                text: qsTr("Choose file")
+                                                font.pixelSize: theme.textSize
+                                                onClicked: {
+                                                    win.activePane = "alt"
+                                                    win.openQuickOpen()
+                                                }
+                                                ToolTip.visible: hovered
+                                                ToolTip.text: qsTr("Open another file in this pane (Ctrl+P)")
+                                            }
+                                            Button {
+                                                objectName: "altSaveButton"
+                                                text: qsTr("Save")
+                                                enabled: win.altDirty && win.altBackend !== null && !win.altBackend.busy
+                                                focusPolicy: Qt.NoFocus
+                                                Material.roundedScale: theme.radius
+                                                onClicked: win.saveAltCurrent()
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        objectName: "altDiskBanner"
+                                        visible: win.altBackend !== null && win.altBackend.diskChanged
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: visible ? 38 : 0
+                                        color: win.tinted(theme.colors.orange || theme.accent, 0.18)
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 8
+                                            anchors.rightMargin: 8
+                                            spacing: 4
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                elide: Text.ElideRight
+                                                font.pixelSize: theme.textSize
+                                                text: win.altBackend !== null && win.altBackend.diskMissing
+                                                      ? qsTr("This file was deleted on disk.")
+                                                      : qsTr("This file changed on disk.")
+                                            }
+                                            CompactButton {
+                                                objectName: "altDiskReloadButton"
+                                                text: qsTr("Reload")
+                                                onClicked: {
+                                                    if (win.altBackend !== null) {
+                                                        win.altBackend.reloadCurrent()
+                                                        win.altBackend.dismissDiskChange()
+                                                    }
+                                                }
+                                            }
+                                            CompactButton {
+                                                visible: win.altDirty
+                                                text: qsTr("Keep my changes")
+                                                onClicked: if (win.altBackend !== null) win.altBackend.dismissDiskChange()
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: win.altBackend === null || win.altBackend.currentFileKind === "text"
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        color: theme.colors.darker_background || theme.background
+                                        LayoutMirroring.enabled: false
+                                        clip: true
+
+                                        TextMetrics {
+                                            id: altDigitMetrics
+                                            font: altEditor.font
+                                            text: "0000"
+                                        }
+
+                                        Rectangle {
+                                            id: altGutter
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: Math.max(42, Math.ceil(altDigitMetrics.advanceWidth
+                                                    * Math.max(2, String(Math.max(1, altEditor.lineCount)).length) / 4) + 22)
+                                            color: theme.colors.lighter_background || theme.background
+                                            clip: true
+
+                                            TextArea {
+                                                id: altLineNumbers
+                                                objectName: "altLineNumbers"
+                                                width: altGutter.width
+                                                y: -altEditorFlick.contentY
+                                                readOnly: true
+                                                activeFocusOnPress: false
+                                                selectByMouse: false
+                                                wrapMode: TextEdit.NoWrap
+                                                horizontalAlignment: TextEdit.AlignRight
+                                                text: win.altLineNumbersText()
+                                                font.family: altEditor.font.family
+                                                font.pixelSize: altEditor.font.pixelSize
+                                                leftPadding: 6
+                                                rightPadding: 8
+                                                topPadding: 12
+                                                bottomPadding: 12
+                                                color: theme.colors.muted || theme.foreground
+                                                background: null
+                                            }
+                                            Rectangle {
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.bottom: parent.bottom
+                                                width: 1
+                                                color: theme.colors.selection || "transparent"
+                                            }
+                                        }
+
+                                        Flickable {
+                                            id: altEditorFlick
+                                            anchors.left: altGutter.right
+                                            anchors.right: parent.right
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            clip: true
+                                            contentWidth: Math.max(altEditor.implicitWidth, width)
+                                            contentHeight: Math.max(altEditor.implicitHeight, height)
+                                            boundsBehavior: Flickable.StopAtBounds
+                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                            TextArea {
+                                                id: altEditor
+                                                objectName: "altEditor"
+                                                width: Math.max(implicitWidth, altEditorFlick.width)
+                                                height: Math.max(implicitHeight, altEditorFlick.height)
+                                                readOnly: win.altBackend === null
+                                                          || win.altBackend.currentFileKind !== "text"
+                                                wrapMode: TextEdit.NoWrap
+                                                selectByMouse: true
+                                                font.family: "monospace"
+                                                font.pixelSize: win.editorPixelSize
+                                                color: theme.foreground
+                                                selectionColor: theme.accent
+                                                selectedTextColor: theme.accentForeground
+                                                leftPadding: 14
+                                                rightPadding: 14
+                                                topPadding: 12
+                                                bottomPadding: 12
+                                                background: Rectangle { color: "transparent" }
+                                                onActiveFocusChanged: if (activeFocus) win.activePane = "alt"
+                                                onTextChanged: win.onAltEditorTextChanged()
+                                                onCursorRectangleChanged: if (activeFocus) win.ensureEditorCursorVisible()
+                                                Keys.onTabPressed: function (event) {
+                                                    altEditor.insert(altEditor.cursorPosition, "    ")
+                                                    event.accepted = true
+                                                }
+                                                Keys.onEscapePressed: function (event) {
+                                                    if (win.findVisible) {
+                                                        win.closeFind()
+                                                        event.accepted = true
+                                                    }
+                                                }
+                                                Highlighter {
+                                                    textDocument: altEditor.textDocument
+                                                    language: win.altBackend !== null && win.altBackend.currentFile !== ""
+                                                              ? win.altBackend.languageFor(win.altBackend.currentFile)
+                                                              : "text"
+                                                    colors: win.highlightColors
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: win.altBackend !== null && win.altBackend.currentFileKind !== "text"
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        color: theme.colors.darker_background || theme.background
+                                        clip: true
+
+                                        RowLayout {
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.top: parent.top
+                                            anchors.margins: 8
+                                            spacing: 4
+                                            visible: win.altBackend !== null && win.altBackend.currentFileKind === "pdf"
+
+                                            CompactButton {
+                                                objectName: "altPdfPreviousButton"
+                                                text: qsTr("Previous")
+                                                enabled: win.altBackend !== null && !win.altBackend.pdfLoading
+                                                         && win.altBackend.pdfPage > 0
+                                                onClicked: if (win.altBackend !== null)
+                                                           win.altBackend.goToPdfPage(win.altBackend.pdfPage - 1)
+                                            }
+                                            Label {
+                                                text: win.altBackend !== null && win.altBackend.pdfPageCount > 0
+                                                      ? qsTr("Page %1 of %2").arg(win.altBackend.pdfPage + 1).arg(win.altBackend.pdfPageCount)
+                                                      : ""
+                                                font.pixelSize: theme.textSize
+                                                color: theme.colors.muted || theme.foreground
+                                            }
+                                            CompactButton {
+                                                objectName: "altPdfNextButton"
+                                                text: qsTr("Next")
+                                                enabled: win.altBackend !== null && !win.altBackend.pdfLoading
+                                                         && win.altBackend.pdfPage + 1 < win.altBackend.pdfPageCount
+                                                onClicked: if (win.altBackend !== null)
+                                                           win.altBackend.goToPdfPage(win.altBackend.pdfPage + 1)
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                            CompactButton {
+                                                text: qsTr("Rotate")
+                                                onClicked: if (win.altBackend !== null) win.altBackend.rotatePdfPage()
+                                            }
+                                        }
+
+                                        Flickable {
+                                            anchors.fill: parent
+                                            anchors.topMargin: win.altBackend !== null
+                                                              && win.altBackend.currentFileKind === "pdf" ? 48 : 0
+                                            clip: true
+                                            contentWidth: Math.max(width, altPreviewImage.width + 32)
+                                            contentHeight: Math.max(height, altPreviewImage.height + 32)
+                                            boundsBehavior: Flickable.StopAtBounds
+                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                            Image {
+                                                id: altPreviewImage
+                                                objectName: "altPreviewImage"
+                                                x: Math.max(16, (parent.width - width) / 2)
+                                                y: Math.max(16, (parent.height - height) / 2)
+                                                source: win.altBackend === null ? ""
+                                                        : (win.altBackend.currentFileKind === "image"
+                                                           ? win.altBackend.currentFileUrl + "?v=" + win.altBackend.fileRevision
+                                                           : (win.altBackend.currentFileKind === "pdf"
+                                                              ? win.altBackend.pdfImageUrl : ""))
+                                                cache: false
+                                                asynchronous: true
+                                                smooth: true
+                                                fillMode: Image.PreserveAspectFit
+                                                readonly property real altScale: Math.min(
+                                                    1.0,
+                                                    Math.max(0.05, (width > 0 ? 400 : 400) / Math.max(1, sourceSize.width)),
+                                                    Math.max(0.05, 400 / Math.max(1, sourceSize.height)))
+                                                width: Math.max(1, sourceSize.width * Math.min(1, 360 / Math.max(1, sourceSize.width)))
+                                                height: Math.max(1, sourceSize.height * Math.min(1, 360 / Math.max(1, sourceSize.width)))
+                                                rotation: win.altBackend !== null
+                                                          && win.altBackend.currentFileKind === "pdf"
+                                                          ? win.altBackend.pdfRotation : 0
+                                                transformOrigin: Item.Center
+                                            }
                                         }
                                     }
                                 }
@@ -1600,6 +2680,24 @@ ApplicationWindow {
                                         font.bold: true
                                         font.pixelSize: theme.textSize + 1
                                     }
+                                    CompactButton {
+                                        objectName: "stageAllButton"
+                                        text: qsTr("Stage all")
+                                        font.pixelSize: theme.textSize
+                                        enabled: !backend.busy && backend.changeList.length > 0
+                                        onClicked: backend.stageAll()
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Stage every changed file")
+                                    }
+                                    CompactButton {
+                                        objectName: "unstageAllButton"
+                                        text: qsTr("Unstage all")
+                                        font.pixelSize: theme.textSize
+                                        enabled: !backend.busy && backend.hasStaged
+                                        onClicked: backend.unstageAll()
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Unstage every staged file")
+                                    }
                                     Item { Layout.fillWidth: true }
                                     TextField {
                                         id: commitField
@@ -1636,99 +2734,200 @@ ApplicationWindow {
                                     spacing: 10
 
                                     Rectangle {
-                                        Layout.preferredWidth: 270
+                                        Layout.preferredWidth: 330
                                         Layout.fillHeight: true
                                         color: theme.colors.darker_background || theme.background
                                         radius: Math.min(4, theme.radius)
                                         clip: true
 
-                                        ListView {
-                                            id: changesList
-                                            objectName: "changesList"
+                                        ColumnLayout {
                                             anchors.fill: parent
-                                            clip: true
-                                            spacing: 1
-                                            model: backend.changeList
-                                            ScrollBar.vertical: ScrollBar {}
-                                            delegate: Rectangle {
-                                                id: changeRow
-                                                required property var modelData
-                                                width: ListView.view.width
-                                                height: 34
-                                                radius: Math.min(4, theme.radius)
-                                                color: backend.diffPath === changeRow.modelData.path
-                                                       ? theme.accent
-                                                       : (changeMouse.containsMouse
-                                                          ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
-                                                                    theme.colors.selection.b, 0.35)
-                                                          : "transparent")
+                                            spacing: 0
 
-                                                MouseArea {
-                                                    id: changeMouse
-                                                    anchors.fill: parent
-                                                    hoverEnabled: true
-                                                    onClicked: {
-                                                        if (backend.diffPath === changeRow.modelData.path)
-                                                            backend.showDiff("")
-                                                        else
-                                                            backend.showDiff(changeRow.modelData.path)
-                                                    }
-                                                }
+                                            Rectangle {
+                                                objectName: "mergeBanner"
+                                                visible: backend.mergeInProgress || backend.conflictPaths.length > 0
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: visible ? 36 : 0
+                                                color: win.tinted(theme.colors.red || theme.accent, 0.16)
+
                                                 RowLayout {
                                                     anchors.fill: parent
                                                     anchors.leftMargin: 8
-                                                    anchors.rightMargin: 4
-                                                    spacing: 6
+                                                    anchors.rightMargin: 6
+                                                    spacing: 4
 
                                                     Label {
-                                                        Layout.preferredWidth: 20
-                                                        text: changeRow.modelData.status
-                                                        font.bold: true
-                                                        font.family: "monospace"
-                                                        horizontalAlignment: Text.AlignHCenter
-                                                        color: backend.diffPath === changeRow.modelData.path
-                                                               ? theme.accentForeground : theme.accent
-                                                    }
-                                                    Label {
                                                         Layout.fillWidth: true
-                                                        text: changeRow.modelData.path
-                                                        elide: Text.ElideMiddle
+                                                        elide: Text.ElideRight
                                                         font.pixelSize: theme.textSize
-                                                        color: backend.diffPath === changeRow.modelData.path
-                                                               ? theme.accentForeground
-                                                               : theme.foreground
+                                                        font.bold: backend.conflictPaths.length > 0
+                                                        text: backend.conflictPaths.length > 0
+                                                              ? qsTr("%Ln conflicts", "", backend.conflictPaths.length)
+                                                              : qsTr("Merge in progress")
                                                     }
-                                                    Button {
-                                                        id: discardChangeButton
-                                                        objectName: "discardFileButton"
-                                                        text: qsTr("Discard")
-                                                        flat: true
-                                                        focusPolicy: Qt.NoFocus
-                                                        leftPadding: 6
-                                                        rightPadding: 6
-                                                        topPadding: 2
-                                                        bottomPadding: 2
-                                                        font.pixelSize: Math.max(9, theme.textSize - 1)
-                                                        Material.roundedScale: theme.radius
-                                                        enabled: !backend.busy
-                                                        onClicked: win.askDiscard(changeRow.modelData.path)
-                                                        contentItem: Label {
-                                                            text: discardChangeButton.text
-                                                            font: discardChangeButton.font
-                                                            color: backend.diffPath === changeRow.modelData.path
-                                                                   ? theme.accentForeground : theme.accent
+                                                    CompactButton {
+                                                        objectName: "continueMergeButton"
+                                                        text: qsTr("Continue")
+                                                        font.pixelSize: theme.textSize
+                                                        enabled: !backend.busy && backend.conflictPaths.length === 0
+                                                        visible: backend.mergeInProgress
+                                                        onClicked: backend.continueMerge()
+                                                    }
+                                                    CompactButton {
+                                                        objectName: "abortMergeButton"
+                                                        text: qsTr("Abort")
+                                                        font.pixelSize: theme.textSize
+                                                        enabled: !backend.busy && backend.mergeInProgress
+                                                        onClicked: backend.abortMerge()
+                                                    }
+                                                }
+                                            }
+
+                                            ListView {
+                                                id: changesList
+                                                objectName: "changesList"
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                clip: true
+                                                spacing: 1
+                                                model: backend.changeList
+                                                ScrollBar.vertical: ScrollBar {}
+                                                delegate: Rectangle {
+                                                    id: changeRow
+                                                    required property var modelData
+                                                    width: ListView.view.width
+                                                    height: 36
+                                                    radius: Math.min(4, theme.radius)
+                                                    color: backend.diffPath === changeRow.modelData.path
+                                                           ? theme.accent
+                                                           : (changeMouse.containsMouse
+                                                              ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
+                                                                        theme.colors.selection.b, 0.35)
+                                                              : "transparent")
+
+                                                    MouseArea {
+                                                        id: changeMouse
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        onClicked: {
+                                                            if (changeRow.modelData.conflict) {
+                                                                win.openConflict(changeRow.modelData.path)
+                                                            } else if (backend.diffPath === changeRow.modelData.path) {
+                                                                backend.showDiff("")
+                                                            } else {
+                                                                backend.showDiff(changeRow.modelData.path)
+                                                            }
+                                                        }
+                                                    }
+                                                    RowLayout {
+                                                        anchors.fill: parent
+                                                        anchors.leftMargin: 8
+                                                        anchors.rightMargin: 4
+                                                        spacing: 4
+
+                                                        Label {
+                                                            Layout.preferredWidth: 18
+                                                            text: changeRow.modelData.status
+                                                            font.bold: true
+                                                            font.family: "monospace"
                                                             horizontalAlignment: Text.AlignHCenter
-                                                            verticalAlignment: Text.AlignVCenter
+                                                            color: changeRow.modelData.conflict
+                                                                   ? (theme.colors.red || theme.accent)
+                                                                   : (backend.diffPath === changeRow.modelData.path
+                                                                      ? theme.accentForeground : theme.accent)
+                                                        }
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            Layout.minimumWidth: 30
+                                                            text: changeRow.modelData.path
+                                                            elide: Text.ElideMiddle
+                                                            font.pixelSize: theme.textSize
+                                                            color: backend.diffPath === changeRow.modelData.path
+                                                                   ? theme.accentForeground
+                                                                   : (changeRow.modelData.conflict
+                                                                      ? (theme.colors.red || theme.accent)
+                                                                      : theme.foreground)
+                                                        }
+                                                        Button {
+                                                            id: resolveConflictButton
+                                                            objectName: "resolveConflictButton"
+                                                            visible: changeRow.modelData.conflict === true
+                                                            text: qsTr("Resolve")
+                                                            flat: true
+                                                            focusPolicy: Qt.NoFocus
+                                                            leftPadding: 4
+                                                            rightPadding: 4
+                                                            topPadding: 2
+                                                            bottomPadding: 2
+                                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                            Material.roundedScale: theme.radius
+                                                            onClicked: win.openConflict(changeRow.modelData.path)
+                                                        }
+                                                        Button {
+                                                            id: stageChangeButton
+                                                            objectName: "stageFileButton"
+                                                            visible: !changeRow.modelData.conflict
+                                                            text: changeRow.modelData.unstaged ? qsTr("Stage") : qsTr("Unstage")
+                                                            flat: true
+                                                            focusPolicy: Qt.NoFocus
+                                                            leftPadding: 4
+                                                            rightPadding: 4
+                                                            topPadding: 2
+                                                            bottomPadding: 2
+                                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                            Material.roundedScale: theme.radius
+                                                            enabled: !backend.busy
+                                                            onClicked: {
+                                                                if (changeRow.modelData.unstaged)
+                                                                    backend.stageFile(changeRow.modelData.path)
+                                                                else
+                                                                    backend.unstageFile(changeRow.modelData.path)
+                                                            }
+                                                            contentItem: Label {
+                                                                text: stageChangeButton.text
+                                                                font: stageChangeButton.font
+                                                                color: backend.diffPath === changeRow.modelData.path
+                                                                       ? theme.accentForeground : theme.accent
+                                                                horizontalAlignment: Text.AlignHCenter
+                                                                verticalAlignment: Text.AlignVCenter
+                                                            }
+                                                        }
+                                                        Button {
+                                                            id: discardChangeButton
+                                                            objectName: "discardFileButton"
+                                                            text: qsTr("Discard")
+                                                            flat: true
+                                                            focusPolicy: Qt.NoFocus
+                                                            leftPadding: 4
+                                                            rightPadding: 4
+                                                            topPadding: 2
+                                                            bottomPadding: 2
+                                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                            Material.roundedScale: theme.radius
+                                                            enabled: !backend.busy
+                                                            onClicked: win.askDiscard(changeRow.modelData.path)
+                                                            contentItem: Label {
+                                                                text: discardChangeButton.text
+                                                                font: discardChangeButton.font
+                                                                color: backend.diffPath === changeRow.modelData.path
+                                                                       ? theme.accentForeground : theme.accent
+                                                                horizontalAlignment: Text.AlignHCenter
+                                                                verticalAlignment: Text.AlignVCenter
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
-                                        }
-                                        Label {
-                                            anchors.centerIn: parent
-                                            visible: backend.changes.length === 0
-                                            text: qsTr("No changes")
-                                            color: theme.colors.muted || theme.foreground
+                                            Label {
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                visible: backend.changes.length === 0
+                                                text: qsTr("No changes")
+                                                color: theme.colors.muted || theme.foreground
+                                            }
                                         }
                                     }
 
@@ -1740,28 +2939,218 @@ ApplicationWindow {
                                         clip: true
                                         LayoutMirroring.enabled: false
 
-                                        ScrollView {
-                                            id: diffScroll
+                                        ColumnLayout {
                                             anchors.fill: parent
-                                            clip: true
+                                            spacing: 0
 
-                                            TextArea {
-                                                id: diffArea
-                                                objectName: "diffArea"
-                                                readOnly: true
-                                                wrapMode: TextEdit.NoWrap
-                                                selectByMouse: true
-                                                font.family: "monospace"
-                                                font.pixelSize: theme.textSize
-                                                color: theme.foreground
-                                                selectionColor: theme.accent
-                                                selectedTextColor: theme.accentForeground
-                                                text: backend.diffText
-                                                background: Rectangle { color: "transparent" }
-                                                Highlighter {
-                                                    textDocument: diffArea.textDocument
-                                                    language: "diff"
-                                                    colors: win.highlightColors
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 30
+                                                Layout.leftMargin: 8
+                                                Layout.rightMargin: 8
+                                                spacing: 6
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: backend.diffPath !== ""
+                                                          ? backend.diffPath : qsTr("Select a changed file")
+                                                    elide: Text.ElideMiddle
+                                                    font.family: "monospace"
+                                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                    color: theme.colors.muted || theme.foreground
+                                                }
+                                                CompactButton {
+                                                    objectName: "diffModeButton"
+                                                    text: win.diffSideBySide ? qsTr("Unified") : qsTr("Side by side")
+                                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                    enabled: backend.diffText !== ""
+                                                    onClicked: {
+                                                        win.diffSideBySide = !win.diffSideBySide
+                                                        win.saveGeometry()
+                                                    }
+                                                    ToolTip.visible: hovered
+                                                    ToolTip.text: qsTr("Switch between unified and side-by-side diff")
+                                                }
+                                            }
+
+                                            Flickable {
+                                                id: diffFlick
+                                                visible: !win.diffSideBySide
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                clip: true
+                                                contentWidth: diffGutter.width + diffArea.width
+                                                contentHeight: Math.max(diffArea.implicitHeight, height)
+                                                boundsBehavior: Flickable.StopAtBounds
+                                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                                ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                                Rectangle {
+                                                    id: diffGutter
+                                                    width: 72
+                                                    height: Math.max(diffArea.implicitHeight, diffFlick.height)
+                                                    color: theme.colors.lighter_background || theme.background
+
+                                                    TextArea {
+                                                        objectName: "diffLineNumbers"
+                                                        width: parent.width
+                                                        readOnly: true
+                                                        activeFocusOnPress: false
+                                                        selectByMouse: false
+                                                        wrapMode: TextEdit.NoWrap
+                                                        horizontalAlignment: TextEdit.AlignRight
+                                                        text: win.diffLineNumbersText()
+                                                        font.family: "monospace"
+                                                        font.pixelSize: theme.textSize
+                                                        leftPadding: 4
+                                                        rightPadding: 6
+                                                        topPadding: 6
+                                                        bottomPadding: 6
+                                                        color: theme.colors.muted || theme.foreground
+                                                        background: null
+                                                    }
+                                                }
+
+                                                TextArea {
+                                                    id: diffArea
+                                                    objectName: "diffArea"
+                                                    x: diffGutter.width
+                                                    width: Math.max(implicitWidth, diffFlick.width - diffGutter.width)
+                                                    height: Math.max(implicitHeight, diffFlick.height)
+                                                    readOnly: true
+                                                    wrapMode: TextEdit.NoWrap
+                                                    selectByMouse: true
+                                                    font.family: "monospace"
+                                                    font.pixelSize: theme.textSize
+                                                    leftPadding: 8
+                                                    rightPadding: 8
+                                                    topPadding: 6
+                                                    bottomPadding: 6
+                                                    color: theme.foreground
+                                                    selectionColor: theme.accent
+                                                    selectedTextColor: theme.accentForeground
+                                                    text: backend.diffText
+                                                    background: Rectangle { color: "transparent" }
+                                                    Highlighter {
+                                                        textDocument: diffArea.textDocument
+                                                        language: "diff"
+                                                        colors: win.highlightColors
+                                                    }
+                                                }
+                                            }
+
+                                            ListView {
+                                                id: diffSideList
+                                                objectName: "diffSideBySideList"
+                                                visible: win.diffSideBySide
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                clip: true
+                                                model: backend.diffRows
+                                                ScrollBar.vertical: ScrollBar {}
+                                                ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+                                                delegate: Rectangle {
+                                                    id: diffSideRow
+                                                    required property var modelData
+                                                    width: diffSideList.width
+                                                    height: 22
+                                                    color: diffSideRow.modelData.header
+                                                           ? (theme.colors.lighter_background || theme.background)
+                                                           : "transparent"
+
+                                                    Label {
+                                                        anchors.fill: parent
+                                                        anchors.leftMargin: 10
+                                                        anchors.rightMargin: 10
+                                                        visible: diffSideRow.modelData.header === true
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: diffSideRow.modelData.headerText || ""
+                                                        elide: Text.ElideRight
+                                                        font.family: "monospace"
+                                                        font.pixelSize: theme.textSize
+                                                        font.bold: true
+                                                        color: theme.colors.muted || theme.foreground
+                                                    }
+
+                                                    RowLayout {
+                                                        anchors.fill: parent
+                                                        visible: !diffSideRow.modelData.header
+                                                        spacing: 0
+
+                                                        Rectangle {
+                                                            Layout.fillWidth: true
+                                                            Layout.fillHeight: true
+                                                            color: diffSideRow.modelData.leftKind === "del"
+                                                                   ? win.tinted(theme.colors.red || theme.accent, 0.18)
+                                                                   : "transparent"
+
+                                                            RowLayout {
+                                                                anchors.fill: parent
+                                                                spacing: 0
+
+                                                                Label {
+                                                                    Layout.preferredWidth: 40
+                                                                    horizontalAlignment: Text.AlignRight
+                                                                    rightPadding: 6
+                                                                    text: diffSideRow.modelData.leftLine > 0
+                                                                          ? String(diffSideRow.modelData.leftLine) : ""
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: theme.textSize
+                                                                    color: theme.colors.muted || theme.foreground
+                                                                }
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    clip: true
+                                                                    text: diffSideRow.modelData.leftText || ""
+                                                                    elide: Text.ElideRight
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: theme.textSize
+                                                                    color: diffSideRow.modelData.leftKind === "del"
+                                                                           ? (theme.colors.red || theme.foreground)
+                                                                           : theme.foreground
+                                                                }
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 1
+                                                            Layout.fillHeight: true
+                                                            color: theme.colors.selection || theme.accent
+                                                        }
+                                                        Rectangle {
+                                                            Layout.fillWidth: true
+                                                            Layout.fillHeight: true
+                                                            color: diffSideRow.modelData.rightKind === "add"
+                                                                   ? win.tinted(theme.colors.green || theme.accent, 0.18)
+                                                                   : "transparent"
+
+                                                            RowLayout {
+                                                                anchors.fill: parent
+                                                                spacing: 0
+
+                                                                Label {
+                                                                    Layout.preferredWidth: 40
+                                                                    horizontalAlignment: Text.AlignRight
+                                                                    rightPadding: 6
+                                                                    text: diffSideRow.modelData.rightLine > 0
+                                                                          ? String(diffSideRow.modelData.rightLine) : ""
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: theme.textSize
+                                                                    color: theme.colors.muted || theme.foreground
+                                                                }
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    clip: true
+                                                                    text: diffSideRow.modelData.rightText || ""
+                                                                    elide: Text.ElideRight
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: theme.textSize
+                                                                    color: diffSideRow.modelData.rightKind === "add"
+                                                                           ? (theme.colors.green || theme.foreground)
+                                                                           : theme.foreground
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1776,7 +3165,7 @@ ApplicationWindow {
                             }
                         }
 
-                        // History tab: recent commits and fetch.
+                        // History tab: recent commits, commit detail and fetch.
                         Item {
                             visible: win.dockTab === 1
                             Layout.fillWidth: true
@@ -1807,6 +3196,24 @@ ApplicationWindow {
                                     }
                                     Item { Layout.fillWidth: true }
                                     CompactButton {
+                                        objectName: "undoCommitButton"
+                                        text: qsTr("Undo last commit")
+                                        font.pixelSize: theme.textSize
+                                        enabled: !backend.busy && backend.commits.length > 0
+                                        onClicked: confirmUndoDialog.open()
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Undo the last commit and keep its changes in the working tree")
+                                    }
+                                    CompactButton {
+                                        objectName: "amendCommitButton"
+                                        text: qsTr("Amend")
+                                        font.pixelSize: theme.textSize
+                                        enabled: !backend.busy && backend.commits.length > 0
+                                        onClicked: win.openAmendDialog()
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Change the message of the last commit")
+                                    }
+                                    CompactButton {
                                         objectName: "fetchButton"
                                         text: qsTr("Fetch")
                                         enabled: !backend.busy && backend.branch !== ""
@@ -1816,71 +3223,166 @@ ApplicationWindow {
                                     }
                                 }
 
-                                ListView {
-                                    id: historyList
-                                    objectName: "historyList"
+                                RowLayout {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
-                                    clip: true
-                                    spacing: 2
-                                    model: backend.commits
-                                    ScrollBar.vertical: ScrollBar {}
-                                    delegate: Rectangle {
-                                        id: commitRow
-                                        required property var modelData
-                                        width: ListView.view.width
-                                        height: 32
-                                        radius: Math.min(4, theme.radius)
-                                        color: commitMouse.containsMouse
-                                               ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
-                                                         theme.colors.selection.b, 0.35)
-                                               : "transparent"
+                                    spacing: 8
 
-                                        MouseArea {
-                                            id: commitMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                        }
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 8
-                                            anchors.rightMargin: 8
-                                            spacing: 10
+                                    ColumnLayout {
+                                        Layout.preferredWidth: 360
+                                        Layout.fillHeight: true
+                                        spacing: 2
 
-                                            Label {
-                                                Layout.preferredWidth: 66
-                                                text: commitRow.modelData.hash
-                                                font.family: "monospace"
-                                                font.pixelSize: theme.textSize
-                                                color: theme.accent
+                                        ListView {
+                                            id: historyList
+                                            objectName: "historyList"
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            spacing: 2
+                                            model: backend.commits
+                                            ScrollBar.vertical: ScrollBar {}
+                                            delegate: Rectangle {
+                                                id: commitRow
+                                                required property var modelData
+                                                width: ListView.view.width
+                                                height: 32
+                                                radius: Math.min(4, theme.radius)
+                                                color: backend.commitDetailHash === commitRow.modelData.hash
+                                                       ? theme.accent
+                                                       : (commitMouse.containsMouse
+                                                          ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
+                                                                    theme.colors.selection.b, 0.35)
+                                                          : "transparent")
+
+                                                MouseArea {
+                                                    id: commitMouse
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    onClicked: {
+                                                        if (backend.commitDetailHash === commitRow.modelData.hash)
+                                                            backend.closeCommit()
+                                                        else
+                                                            backend.showCommit(commitRow.modelData.hash)
+                                                    }
+                                                }
+                                                RowLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 8
+                                                    anchors.rightMargin: 8
+                                                    spacing: 10
+
+                                                    Label {
+                                                        Layout.preferredWidth: 62
+                                                        text: commitRow.modelData.hash
+                                                        font.family: "monospace"
+                                                        font.pixelSize: theme.textSize
+                                                        color: backend.commitDetailHash === commitRow.modelData.hash
+                                                               ? theme.accentForeground : theme.accent
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: commitRow.modelData.subject
+                                                        elide: Text.ElideRight
+                                                        font.pixelSize: theme.textSize
+                                                        color: backend.commitDetailHash === commitRow.modelData.hash
+                                                               ? theme.accentForeground : theme.foreground
+                                                    }
+                                                    Label {
+                                                        text: commitRow.modelData.date
+                                                        font.pixelSize: theme.textSize
+                                                        color: backend.commitDetailHash === commitRow.modelData.hash
+                                                               ? theme.accentForeground
+                                                               : (theme.colors.muted || theme.foreground)
+                                                    }
+                                                }
                                             }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: backend.commits.length === 0
+                                            text: qsTr("No commits yet")
+                                            horizontalAlignment: Text.AlignHCenter
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        color: theme.colors.darker_background || theme.background
+                                        radius: Math.min(4, theme.radius)
+                                        clip: true
+                                        LayoutMirroring.enabled: false
+
+                                        ColumnLayout {
+                                            anchors.fill: parent
+                                            spacing: 0
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 30
+                                                Layout.leftMargin: 8
+                                                Layout.rightMargin: 6
+                                                spacing: 6
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: backend.commitDetailHash !== ""
+                                                          ? qsTr("Commit %1").arg(backend.commitDetailHash)
+                                                          : qsTr("Commit details")
+                                                    font.family: "monospace"
+                                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                    font.bold: true
+                                                    color: theme.colors.muted || theme.foreground
+                                                }
+                                                CompactButton {
+                                                    objectName: "closeCommitButton"
+                                                    visible: backend.commitDetailHash !== ""
+                                                    text: qsTr("Close")
+                                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                    onClicked: backend.closeCommit()
+                                                }
+                                            }
+
+                                            ScrollView {
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                clip: true
+
+                                                TextArea {
+                                                    id: commitDetailArea
+                                                    objectName: "commitDetailArea"
+                                                    readOnly: true
+                                                    wrapMode: TextEdit.Wrap
+                                                    selectByMouse: true
+                                                    font.family: "monospace"
+                                                    font.pixelSize: theme.textSize
+                                                    leftPadding: 8
+                                                    rightPadding: 8
+                                                    topPadding: 6
+                                                    bottomPadding: 6
+                                                    color: theme.foreground
+                                                    selectionColor: theme.accent
+                                                    selectedTextColor: theme.accentForeground
+                                                    text: backend.commitDetailText
+                                                    background: Rectangle { color: "transparent" }
+                                                }
+                                            }
+
                                             Label {
                                                 Layout.fillWidth: true
-                                                text: commitRow.modelData.subject
-                                                elide: Text.ElideRight
-                                                font.pixelSize: theme.textSize
-                                            }
-                                            Label {
-                                                text: commitRow.modelData.author
-                                                elide: Text.ElideRight
-                                                Layout.maximumWidth: 150
-                                                font.pixelSize: theme.textSize
+                                                Layout.fillHeight: true
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                visible: backend.commitDetailHash === ""
+                                                text: qsTr("Select a commit to see its files and diff.")
                                                 color: theme.colors.muted || theme.foreground
-                                            }
-                                            Label {
-                                                text: commitRow.modelData.date
-                                                font.pixelSize: theme.textSize
-                                                color: theme.colors.muted || theme.foreground
+                                                wrapMode: Text.Wrap
+                                                padding: 12
                                             }
                                         }
                                     }
-                                }
-                                Label {
-                                    Layout.fillWidth: true
-                                    visible: backend.commits.length === 0
-                                    text: qsTr("No commits yet")
-                                    horizontalAlignment: Text.AlignHCenter
-                                    color: theme.colors.muted || theme.foreground
                                 }
                             }
                         }
@@ -2021,7 +3523,7 @@ ApplicationWindow {
         id: fileMenu
         MenuItem {
             text: qsTr("Open")
-            onTriggered: win.selectFile(win.fileMenuTarget)
+            onTriggered: win.openInActivePane(win.fileMenuTarget)
         }
         MenuItem {
             text: qsTr("Rename…")
@@ -2163,7 +3665,9 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("You have unsaved changes in %1. Quit anyway?").arg(backend.currentFile)
+                text: qsTr("You have unsaved changes in %1. Quit anyway?").arg(
+                          win.altDirty && !win.dirty && win.altBackend !== null
+                          ? win.altBackend.currentFile : backend.currentFile)
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -2179,6 +3683,7 @@ ApplicationWindow {
                     text: qsTr("Discard and quit")
                     Material.roundedScale: theme.radius
                     onClicked: {
+                        win.discardAllDrafts()
                         win.quitApproved = true
                         quitDialog.close()
                         Qt.quit()
@@ -2709,6 +4214,571 @@ ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: altDiscardDialog
+        objectName: "altDiscardDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 480
+        title: qsTr("Unsaved changes")
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+        onClosed: win.altPendingFile = ""
+
+        contentItem: ColumnLayout {
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("You have unsaved changes in %1.").arg(
+                          win.altBackend !== null ? win.altBackend.currentFile : "")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    text: qsTr("Cancel")
+                    Material.roundedScale: theme.radius
+                    onClicked: altDiscardDialog.close()
+                }
+                Button {
+                    objectName: "altDiscardConfirmButton"
+                    text: qsTr("Discard")
+                    Material.roundedScale: theme.radius
+                    onClicked: {
+                        var target = win.altPendingFile
+                        win.altPendingFile = ""
+                        altDiscardDialog.close()
+                        win.resetAltEditorToDisk()
+                        if (win.altBackend !== null && target !== "") {
+                            win.altBackend.openFile(target)
+                            win.syncAltText()
+                        }
+                    }
+                }
+                PrimaryButton {
+                    objectName: "altDiscardSaveButton"
+                    text: qsTr("Save and open")
+                    onClicked: {
+                        var target = win.altPendingFile
+                        win.altPendingFile = ""
+                        altDiscardDialog.close()
+                        win.saveAltCurrent()
+                        if (win.altBackend !== null && target !== "") {
+                            win.altBackend.openFile(target)
+                            win.syncAltText()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: draftDialog
+        objectName: "draftDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 500
+        title: qsTr("Recover unsaved draft")
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Taller found unsaved changes in %1 from a previous session.").arg(win.draftPath)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    objectName: "discardDraftButton"
+                    text: qsTr("Discard draft")
+                    Material.roundedScale: theme.radius
+                    onClicked: win.discardRecoveredDraft()
+                }
+                PrimaryButton {
+                    objectName: "restoreDraftButton"
+                    text: qsTr("Restore draft")
+                    onClicked: win.restoreDraft()
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: quickOpenPalette
+        objectName: "quickOpenPalette"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 560
+        implicitHeight: 420
+        padding: 14
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            TextField {
+                id: quickOpenField
+                objectName: "quickOpenField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Type a file name…")
+                selectByMouse: true
+                font.pixelSize: theme.textSize + 1
+                Material.roundedScale: theme.radius
+                onTextChanged: {
+                    win.quickOpenIndex = 0
+                    win.updateQuickOpen()
+                }
+                onAccepted: win.openQuickOpenSelection()
+                Keys.onDownPressed: {
+                    win.moveQuickOpen(1)
+                    event.accepted = true
+                }
+                Keys.onUpPressed: {
+                    win.moveQuickOpen(-1)
+                    event.accepted = true
+                }
+                Keys.onEscapePressed: {
+                    quickOpenPalette.close()
+                    event.accepted = true
+                }
+            }
+            ListView {
+                id: quickOpenList
+                objectName: "quickOpenList"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 1
+                model: win.quickOpenRows
+                currentIndex: win.quickOpenIndex
+                highlightFollowsCurrentItem: true
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    id: quickRow
+                    required property string modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: 32
+                    radius: Math.min(4, theme.radius)
+                    color: quickRow.index === win.quickOpenIndex
+                           ? theme.accent
+                           : (quickMouse.containsMouse
+                              ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
+                                        theme.colors.selection.b, 0.35)
+                              : "transparent")
+                    Label {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        verticalAlignment: Text.AlignVCenter
+                        text: quickRow.modelData
+                        elide: Text.ElideMiddle
+                        font.family: "monospace"
+                        font.pixelSize: theme.textSize
+                        color: quickRow.index === win.quickOpenIndex
+                               ? theme.accentForeground : theme.foreground
+                    }
+                    MouseArea {
+                        id: quickMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            win.quickOpenIndex = quickRow.index
+                            win.openQuickOpenSelection()
+                        }
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: win.quickOpenRows.length === 0
+                text: qsTr("No matching files")
+                horizontalAlignment: Text.AlignHCenter
+                color: theme.colors.muted || theme.foreground
+            }
+        }
+    }
+
+    Dialog {
+        id: repoSearchDialog
+        objectName: "repoSearchDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 720
+        implicitHeight: 520
+        padding: 14
+        title: qsTr("Search in the repository")
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                TextField {
+                    id: repoSearchField
+                    objectName: "repoSearchField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Search text in all files")
+                    selectByMouse: true
+                    font.pixelSize: theme.textSize + 1
+                    Material.roundedScale: theme.radius
+                    onTextChanged: {
+                        repoSearchTimer.stop()
+                        if (text.length === 0) {
+                            repoSearchTimer.stop()
+                            backend.searchRepository("", false)
+                        } else {
+                            repoSearchTimer.restart()
+                        }
+                    }
+                    onAccepted: {
+                        repoSearchTimer.stop()
+                        win.runRepoSearch()
+                    }
+                    Keys.onEscapePressed: {
+                        repoSearchDialog.close()
+                        event.accepted = true
+                    }
+                }
+                CheckBox {
+                    id: repoMatchCaseBox
+                    objectName: "repoMatchCaseBox"
+                    text: qsTr("Match case")
+                    onToggled: if (repoSearchField.text.length > 0) win.runRepoSearch()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: backend.searchRunning
+                text: qsTr("Searching…")
+                color: theme.colors.muted || theme.foreground
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: !backend.searchRunning && backend.searchError !== ""
+                wrapMode: Text.Wrap
+                text: backend.searchError
+                color: theme.colors.red || theme.accent
+            }
+            ListView {
+                id: repoSearchList
+                objectName: "repoSearchList"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 1
+                model: backend.searchResults
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    id: searchRow
+                    required property var modelData
+                    width: ListView.view.width
+                    height: 36
+                    radius: Math.min(4, theme.radius)
+                    color: searchMouse.containsMouse
+                           ? Qt.rgba(theme.colors.selection.r, theme.colors.selection.g,
+                                     theme.colors.selection.b, 0.35)
+                           : "transparent"
+                    MouseArea {
+                        id: searchMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: win.openSearchResult(searchRow.modelData.path, searchRow.modelData.line, repoSearchField.text)
+                    }
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        spacing: 0
+                        Label {
+                            Layout.fillWidth: true
+                            text: searchRow.modelData.path + ":" + searchRow.modelData.line
+                            elide: Text.ElideMiddle
+                            font.family: "monospace"
+                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                            color: theme.accent
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: searchRow.modelData.text
+                            elide: Text.ElideRight
+                            font.family: "monospace"
+                            font.pixelSize: theme.textSize
+                            color: theme.foreground
+                        }
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                visible: !backend.searchRunning && backend.searchError === ""
+                         && repoSearchField.text.length > 0 && backend.searchResults.length === 0
+                text: qsTr("No matches")
+                color: theme.colors.muted || theme.foreground
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: !backend.searchRunning && backend.searchError === ""
+                         && repoSearchField.text.length === 0
+                text: qsTr("Type something to search every file in the repository.")
+                color: theme.colors.muted || theme.foreground
+                font.pixelSize: theme.textSize
+            }
+        }
+    }
+
+    Dialog {
+        id: conflictDialog
+        objectName: "conflictDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 760
+        implicitHeight: 560
+        title: qsTr("Resolve conflict: %1").arg(win.conflictTarget)
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Choose which side to keep. You can continue the merge from the Changes tab once every conflict is resolved.")
+                color: theme.colors.muted || theme.foreground
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+
+                TextArea {
+                    id: conflictContentArea
+                    objectName: "conflictContentArea"
+                    readOnly: true
+                    wrapMode: TextEdit.NoWrap
+                    selectByMouse: true
+                    font.family: "monospace"
+                    font.pixelSize: theme.textSize
+                    color: theme.foreground
+                    background: Rectangle {
+                        color: theme.colors.darker_background || theme.background
+                        radius: Math.min(4, theme.radius)
+                    }
+                    text: win.conflictTarget !== "" ? backend.conflictContent(win.conflictTarget) : ""
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Button {
+                    objectName: "conflictOursButton"
+                    text: qsTr("Use mine")
+                    Material.roundedScale: theme.radius
+                    onClicked: win.resolveOpenConflict("ours")
+                }
+                Button {
+                    objectName: "conflictTheirsButton"
+                    text: qsTr("Use theirs")
+                    Material.roundedScale: theme.radius
+                    onClicked: win.resolveOpenConflict("theirs")
+                }
+                Button {
+                    objectName: "conflictBothButton"
+                    text: qsTr("Keep both")
+                    Material.roundedScale: theme.radius
+                    onClicked: win.resolveOpenConflict("both")
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: qsTr("Cancel")
+                    Material.roundedScale: theme.radius
+                    onClicked: conflictDialog.close()
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: confirmUndoDialog
+        objectName: "confirmUndoDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 500
+        title: qsTr("Undo last commit")
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Undo the last commit? Its changes stay in the working tree.")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    text: qsTr("Cancel")
+                    Material.roundedScale: theme.radius
+                    onClicked: confirmUndoDialog.close()
+                }
+                PrimaryButton {
+                    objectName: "confirmUndoCommitButton"
+                    text: qsTr("Undo commit")
+                    onClicked: {
+                        confirmUndoDialog.close()
+                        backend.undoLastCommit()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: amendDialog
+        objectName: "amendDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: 500
+        title: qsTr("Amend last commit")
+        closePolicy: Popup.CloseOnEscape
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection || theme.accent
+            radius: theme.radius
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 14
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("New message for the last commit:")
+                color: theme.colors.muted || theme.foreground
+            }
+            TextField {
+                id: amendField
+                objectName: "amendField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Commit message")
+                selectByMouse: true
+                Material.roundedScale: theme.radius
+                onAccepted: if (amendField.text.trim() !== "" && !backend.busy) {
+                    backend.amendCommit(amendField.text)
+                    amendDialog.close()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                Button {
+                    text: qsTr("Cancel")
+                    Material.roundedScale: theme.radius
+                    onClicked: amendDialog.close()
+                }
+                PrimaryButton {
+                    objectName: "confirmAmendButton"
+                    text: qsTr("Amend commit")
+                    enabled: amendField.text.trim() !== "" && !backend.busy
+                    onClicked: {
+                        backend.amendCommit(amendField.text)
+                        amendDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    // Files dropped on the window open in Taller; outside the repository only
+    // images and PDFs are accepted so real student work stays safe.
+    DropArea {
+        id: dropArea
+        objectName: "dropArea"
+        anchors.fill: parent
+        onEntered: function (drag) {
+            drag.accepted = true
+        }
+        onDropped: function (drop) {
+            for (let i = 0; i < drop.urls.length; ++i)
+                win.handleDroppedUrl(drop.urls[i])
+            drop.accept(Qt.CopyAction)
+        }
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -2739,6 +4809,10 @@ ApplicationWindow {
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
                     { keys: "Ctrl+F", action: qsTr("Find in the file") },
+                    { keys: "Ctrl+P", action: qsTr("Quick open a file") },
+                    { keys: "Ctrl+Shift+F", action: qsTr("Search in the repository") },
+                    { keys: "Ctrl+\\", action: qsTr("Switch between single and split view") },
+                    { keys: "Ctrl+Shift+V", action: qsTr("Preview Markdown or HTML") },
                     { keys: "Ctrl+N", action: qsTr("New file") },
                     { keys: "Ctrl+O", action: qsTr("Open opencode in the repository") },
                     { keys: "Ctrl+Shift+O", action: qsTr("Open opencode with the current file") },

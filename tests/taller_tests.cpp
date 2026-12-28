@@ -1,6 +1,8 @@
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -716,6 +718,374 @@ private slots:
             QCOMPARE(ui.value("sidebarWidth").toInt(), 310);
             QCOMPARE(ui.value("changesHeight").toInt(), 190);
         }
+    }
+
+    void backendStagesPerFileAndDiscards() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        auto changeFor = [&](const QString &path) {
+            for (const QVariant &entry : backend.changeList()) {
+                const QVariantMap map = entry.toMap();
+                if (map.value("path").toString() == path)
+                    return map;
+            }
+            return QVariantMap();
+        };
+
+        QVERIFY(write(repo + "/README.md", "# Demo\nCambio uno\n"));
+        QVERIFY(write(repo + "/sub/code.txt", "hola\ncambio dos\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        QTRY_VERIFY(backend.changedPaths().contains("sub/code.txt"));
+        QVERIFY(!backend.hasStaged());
+        QVERIFY(changeFor("README.md").value("unstaged").toBool());
+
+        backend.stageFile("README.md");
+        QTRY_VERIFY(backend.hasStaged());
+        QVERIFY(changeFor("README.md").value("staged").toBool());
+        QVERIFY(!changeFor("README.md").value("unstaged").toBool());
+        QVERIFY(changeFor("sub/code.txt").value("unstaged").toBool());
+
+        backend.unstageFile("README.md");
+        QTRY_VERIFY(!backend.hasStaged());
+        QVERIFY(changeFor("README.md").value("unstaged").toBool());
+
+        backend.stageFile("README.md");
+        QTRY_VERIFY(backend.hasStaged());
+        backend.commit("Solo README");
+        QTRY_VERIFY(!backend.changedPaths().contains("README.md"));
+        QVERIFY(backend.changedPaths().contains("sub/code.txt"));
+        const QString committed = gitOutput(repo, {"show", "--name-only", "--pretty=format:", "HEAD"});
+        QVERIFY(committed.contains("README.md"));
+        QVERIFY(!committed.contains("sub/code.txt"));
+
+        // Stage all and unstage all work on the remaining change.
+        backend.stageAll();
+        QTRY_VERIFY(backend.hasStaged());
+        backend.unstageAll();
+        QTRY_VERIFY(!backend.hasStaged());
+        QVERIFY(backend.changedPaths().contains("sub/code.txt"));
+
+        // A new file can be staged and then discarded away completely.
+        QVERIFY(write(repo + "/nuevo.txt", "temporal\n"));
+        QTRY_VERIFY(backend.changedPaths().contains("nuevo.txt"));
+        backend.stageFile("nuevo.txt");
+        QTRY_VERIFY(backend.hasStaged());
+        QVERIFY(backend.discardFile("nuevo.txt"));
+        QTRY_VERIFY(!backend.changedPaths().contains("nuevo.txt"));
+        QVERIFY(!QFileInfo::exists(repo + "/nuevo.txt"));
+
+        // Discarding a tracked file restores the version in HEAD.
+        QTRY_VERIFY(backend.changedPaths().contains("sub/code.txt"));
+        QVERIFY(backend.discardFile("sub/code.txt"));
+        QTRY_VERIFY(!backend.changedPaths().contains("sub/code.txt"));
+        QFile restored(repo + "/sub/code.txt");
+        QVERIFY(restored.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(restored.readAll()), QString("hola\n"));
+    }
+
+    void backendSearchesAndRendersMarkup() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/sub/notas.md", "# Titulo\n\nHola Mundo\nOtra linea hola\n"));
+        QVERIFY(write(repo + "/index.html", "<h1>Saludo</h1><p>Texto <b>fuerte</b></p>"));
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("sub/notas.md"));
+
+        backend.searchRepository("hola", false);
+        QTRY_VERIFY(!backend.searchRunning());
+        QCOMPARE(backend.searchResults().size(), 3);
+        QVariantMap foundLine3, foundLine4;
+        for (const QVariant &entry : backend.searchResults()) {
+            const QVariantMap map = entry.toMap();
+            if (map.value("path").toString() != "sub/notas.md")
+                continue;
+            if (map.value("line").toInt() == 3)
+                foundLine3 = map;
+            else if (map.value("line").toInt() == 4)
+                foundLine4 = map;
+        }
+        QVERIFY(!foundLine3.isEmpty());
+        QVERIFY(!foundLine4.isEmpty());
+        QVERIFY(foundLine3.value("text").toString().contains("Hola"));
+        QVERIFY(foundLine4.value("text").toString().contains("hola"));
+
+        backend.searchRepository("Hola", true);
+        QTRY_VERIFY(!backend.searchRunning());
+        QCOMPARE(backend.searchResults().size(), 1);
+        QCOMPARE(backend.searchResults().at(0).toMap().value("path").toString(), QString("sub/notas.md"));
+        QCOMPARE(backend.searchResults().at(0).toMap().value("line").toInt(), 3);
+
+        backend.searchRepository("no-existe-en-ningun-archivo", false);
+        QTRY_VERIFY(!backend.searchRunning());
+        QVERIFY(backend.searchResults().isEmpty());
+        QVERIFY(backend.searchError().isEmpty());
+
+        backend.searchRepository("", false);
+        QVERIFY(backend.searchResults().isEmpty());
+
+        backend.openFile("sub/notas.md");
+        QTRY_COMPARE(backend.markupKind(), QString("markdown"));
+        const QString markdown = backend.renderMarkup("# Titulo\n\nTexto **fuerte**", "markdown");
+        QVERIFY(markdown.contains("<h1"));
+        QVERIFY(markdown.contains("Titulo"));
+        QVERIFY(markdown.contains("fuerte"));
+        backend.openFile("index.html");
+        QTRY_COMPARE(backend.markupKind(), QString("html"));
+        const QString html = backend.renderMarkup("<h2>Hola</h2><p><b>mundo</b></p>", "html");
+        QVERIFY(html.contains("Hola"));
+        QVERIFY(html.contains("mundo"));
+        backend.openFile("README.md");
+        QTRY_COMPARE(backend.markupKind(), QString("markdown"));
+    }
+
+    void backendWatchesDiskChangesAndRecoversDrafts() {
+        QTemporaryDir dir, drafts;
+        const QString repo = makeRepo(dir.path());
+        EnvGuard draftGuard("TALLER_DRAFT_DIR");
+        draftGuard.set(drafts.path().toUtf8());
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        backend.openFile("README.md");
+        QTRY_COMPARE(backend.fileContent(), QString("# Demo\n"));
+
+        backend.saveDraft("README.md", "# Demo\nBorrador\n");
+        QVERIFY(backend.hasDraft("README.md"));
+        QCOMPARE(backend.draftFor("README.md"), QString("# Demo\nBorrador\n"));
+        backend.saveDraft("/tmp/fuera.txt", "no");
+        QVERIFY(!backend.hasDraft("/tmp/fuera.txt"));
+
+        QVERIFY(backend.saveFile("# Demo\nGuardado\n"));
+        QVERIFY(!backend.hasDraft("README.md"));
+        QCOMPARE(backend.fileContent(), QString("# Demo\nGuardado\n"));
+
+        // Another editor or opencode rewrites the file: the backend notices
+        // without reloading over the caller's buffer.
+        QVERIFY(write(repo + "/README.md", "# Demo\nCambiado fuera\n"));
+        QTRY_VERIFY(backend.diskChanged());
+        QVERIFY(!backend.diskMissing());
+        QCOMPARE(backend.fileContent(), QString("# Demo\nGuardado\n"));
+        backend.reloadCurrent();
+        QTRY_COMPARE(backend.fileContent(), QString("# Demo\nCambiado fuera\n"));
+        QVERIFY(!backend.diskChanged());
+
+        // A save from Taller itself is not reported as an external change.
+        QVERIFY(backend.saveFile("# Demo\nLocal\n"));
+        QTest::qWait(400);
+        QVERIFY(!backend.diskChanged());
+
+        // Deleting the open file is reported too.
+        QVERIFY(QFile::remove(repo + "/README.md"));
+        QTRY_VERIFY(backend.diskChanged());
+        QTRY_VERIFY(backend.diskMissing());
+        backend.dismissDiskChange();
+        QVERIFY(!backend.diskChanged());
+        QVERIFY(!backend.diskMissing());
+
+        // A draft saved in one backend session is found by the next one.
+        QVERIFY(write(repo + "/README.md", "# Demo\n"));
+        backend.saveDraft("README.md", "# Demo\nRecuperar\n");
+        Backend second(repo);
+        QTRY_VERIFY(second.files().contains("README.md"));
+        second.openFile("README.md");
+        QVERIFY(second.hasDraft("README.md"));
+        QCOMPARE(second.draftFor("README.md"), QString("# Demo\nRecuperar\n"));
+        second.discardDraft("README.md");
+        QVERIFY(!second.hasDraft("README.md"));
+    }
+
+    void backendOpensExternalPreviewsAndUsesPdfTools() {
+        QTemporaryDir dir, outside;
+        const QString repo = makeRepo(dir.path());
+        const QString image = outside.path() + "/foto.png";
+        const QString pdf = outside.path() + "/documento.pdf";
+        const QString text = outside.path() + "/notas.txt";
+        QVERIFY(makeSampleImage(image));
+        QVERIFY(makeSamplePdf(pdf));
+        QVERIFY(write(text, "fuera\n"));
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+
+        QVERIFY(backend.openPath(image));
+        QVERIFY(backend.externalFile());
+        QCOMPARE(backend.currentFileKind(), QString("image"));
+        QVERIFY(backend.currentFileUrl().startsWith("file://"));
+        QVERIFY(!backend.saveFile("x"));
+        QVERIFY(backend.message().contains("cannot be edited"));
+
+        QVERIFY(!backend.openPath(text));
+        QVERIFY(backend.message().contains("Only images and PDFs"));
+
+        QVERIFY(backend.openPath(pdf));
+        QVERIFY(backend.externalFile());
+        QCOMPARE(backend.currentFileKind(), QString("pdf"));
+        QTRY_COMPARE(backend.pdfPageCount(), 2);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QVERIFY(backend.pdfError().isEmpty());
+
+        backend.rotatePdfPage();
+        QCOMPARE(backend.pdfRotation(), 90);
+        backend.rotatePdfPage();
+        backend.rotatePdfPage();
+        backend.rotatePdfPage();
+        QCOMPARE(backend.pdfRotation(), 0);
+
+        backend.searchPdf("Segunda");
+        QTRY_VERIFY(!backend.pdfSearching());
+        QVERIFY(!backend.pdfMatches().isEmpty());
+        QCOMPARE(backend.pdfMatches().at(0).toMap().value("page").toInt(), 1);
+        QVERIFY(backend.pdfMatches().at(0).toMap().value("snippet").toString().contains("Segunda"));
+        QTRY_COMPARE(backend.pdfPage(), 1);
+        QTRY_VERIFY(!backend.pdfLoading());
+
+        backend.searchPdf("no-existe");
+        QTRY_VERIFY(!backend.pdfSearching());
+        QVERIFY(backend.pdfMatches().isEmpty());
+        QVERIFY(backend.message().contains("No matches for no-existe."));
+
+        backend.goToPdfPage(0);
+        QTRY_COMPARE(backend.pdfPage(), 0);
+        QTRY_VERIFY(!backend.pdfLoading());
+        backend.copyPdfPageText();
+        QTRY_VERIFY(backend.message().contains("Copied the text of page 1."));
+        if (QClipboard *clipboard = QGuiApplication::clipboard())
+            QVERIFY(clipboard->text().contains("Primera"));
+
+        // A file dragged from inside the repository opens in the editor again.
+        QVERIFY(backend.openPath(repo + "/README.md"));
+        QVERIFY(!backend.externalFile());
+        QCOMPARE(backend.currentFile(), QString("README.md"));
+        QVERIFY(backend.openPath("sub/code.txt"));
+        QCOMPARE(backend.currentFile(), QString("sub/code.txt"));
+    }
+
+    void backendShowsHistoryAndAmendsOrUndoesCommits() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/README.md", "# Demo\nSegundo\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Segundo"}));
+        Backend backend(repo);
+        QTRY_VERIFY(backend.commits().size() >= 2);
+        const QString hash = backend.commits().at(0).toMap().value("hash").toString();
+        QCOMPARE(backend.commits().at(0).toMap().value("subject").toString(), QString("Segundo"));
+
+        backend.showCommit(hash);
+        QTRY_COMPARE(backend.commitDetailHash(), hash);
+        QVERIFY(backend.commitDetailText().contains("Segundo"));
+        QVERIFY(backend.commitDetailText().contains("README.md"));
+        backend.closeCommit();
+        QVERIFY(backend.commitDetailHash().isEmpty());
+        QVERIFY(backend.commitDetailText().isEmpty());
+        backend.showCommit("no-es-un-hash");
+        QVERIFY(backend.message().contains("Invalid commit"));
+
+        backend.amendCommit("");
+        QVERIFY(backend.message().contains("Write a commit message."));
+        backend.amendCommit("Segundo corregido");
+        QTRY_COMPARE(gitOutput(repo, {"log", "-1", "--pretty=%s"}), QString("Segundo corregido"));
+        QTRY_COMPARE(backend.commits().at(0).toMap().value("subject").toString(),
+                     QString("Segundo corregido"));
+        QVERIFY(backend.message().contains("Amended the last commit"));
+
+        backend.undoLastCommit();
+        QTRY_COMPARE(backend.commits().size(), 1);
+        QCOMPARE(gitOutput(repo, {"log", "-1", "--pretty=%s"}), QString("Initial"));
+        QVERIFY(backend.changedPaths().contains("README.md"));
+        QVERIFY(backend.message().contains("Last commit undone"));
+
+        // A repository with a single commit can also undo it.
+        backend.undoLastCommit();
+        QTRY_VERIFY(backend.commits().isEmpty());
+        QVERIFY(backend.changedPaths().contains("README.md"));
+    }
+
+    void backendResolvesMergeConflicts() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/extra.txt", "extra base\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Extra base"}));
+        QVERIFY(runGit(repo, {"checkout", "-b", "otra"}));
+        QVERIFY(write(repo + "/README.md", "# Rama\n"));
+        QVERIFY(write(repo + "/sub/code.txt", "codigo rama\n"));
+        QVERIFY(write(repo + "/extra.txt", "extra rama\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Cambios de la rama"}));
+        QVERIFY(runGit(repo, {"checkout", "main"}));
+        QVERIFY(write(repo + "/README.md", "# Principal\n"));
+        QVERIFY(write(repo + "/sub/code.txt", "codigo principal\n"));
+        QVERIFY(write(repo + "/extra.txt", "extra principal\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Cambios de main"}));
+        QVERIFY(!runGit(repo, {"merge", "otra"}));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.mergeInProgress());
+        QTRY_VERIFY(backend.conflictPaths().contains("README.md"));
+        QVERIFY(backend.conflictPaths().contains("sub/code.txt"));
+        QVERIFY(backend.conflictPaths().contains("extra.txt"));
+        QVERIFY(backend.conflictContent("README.md").contains("<<<<<<<"));
+        bool sawConflictRow = false;
+        for (const QVariant &entry : backend.changeList()) {
+            const QVariantMap map = entry.toMap();
+            if (map.value("path").toString() == "README.md")
+                sawConflictRow = map.value("conflict").toBool();
+        }
+        QVERIFY(sawConflictRow);
+
+        backend.resolveConflict("README.md", "weird");
+        QVERIFY(backend.message().contains("Unknown conflict choice: weird"));
+        QVERIFY(backend.conflictPaths().contains("README.md"));
+
+        backend.resolveConflict("README.md", "both");
+        QTRY_VERIFY(!backend.conflictPaths().contains("README.md"));
+        QFile both(repo + "/README.md");
+        QVERIFY(both.open(QIODevice::ReadOnly));
+        const QString bothText = QString::fromUtf8(both.readAll());
+        QVERIFY(bothText.contains("# Principal"));
+        QVERIFY(bothText.contains("# Rama"));
+        QVERIFY(!bothText.contains("<<<<<<<"));
+
+        backend.resolveConflict("extra.txt", "ours");
+        QTRY_VERIFY(!backend.conflictPaths().contains("extra.txt"));
+        QFile ours(repo + "/extra.txt");
+        QVERIFY(ours.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(ours.readAll()), QString("extra principal\n"));
+
+        backend.resolveConflict("sub/code.txt", "theirs");
+        QTRY_VERIFY(!backend.conflictPaths().contains("sub/code.txt"));
+        QFile theirs(repo + "/sub/code.txt");
+        QVERIFY(theirs.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(theirs.readAll()), QString("codigo rama\n"));
+
+        QSignalSpy mergeSpy(&backend, &Backend::operationFinished);
+        backend.continueMerge();
+        QTRY_VERIFY(sawOperation(mergeSpy, "merge", true));
+        QTRY_VERIFY(!backend.mergeInProgress());
+
+        // A second conflict can be aborted, keeping the main branch contents.
+        QVERIFY(runGit(repo, {"checkout", "-b", "otra2"}));
+        QVERIFY(write(repo + "/README.md", "# Otra2\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Rama dos"}));
+        QVERIFY(runGit(repo, {"checkout", "main"}));
+        QVERIFY(write(repo + "/README.md", "# Main2\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Main dos"}));
+        QVERIFY(!runGit(repo, {"merge", "otra2"}));
+        backend.refresh();
+        QTRY_VERIFY(backend.mergeInProgress());
+        QTRY_VERIFY(backend.conflictPaths().contains("README.md"));
+        QSignalSpy abortSpy(&backend, &Backend::operationFinished);
+        backend.abortMerge();
+        QTRY_VERIFY(sawOperation(abortSpy, "merge", true));
+        QTRY_VERIFY(!backend.mergeInProgress());
+        QTRY_VERIFY(backend.conflictPaths().isEmpty());
+        QFile mainFile(repo + "/README.md");
+        QVERIFY(mainFile.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(mainFile.readAll()), QString("# Main2\n"));
     }
 
     void backendKnowsLanguages() {
@@ -1601,6 +1971,406 @@ private slots:
         QVERIFY(editor->isVisible());
         QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
         QCOMPARE(backend.pdfPageCount(), 0);
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowSplitsViewsQuickOpensSearchesAndPreviewsMarkup() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/guia.md", "# Guia\n\nTexto **fuerte**\n"));
+        QVERIFY(write(repo + "/sub/aguja.txt", "linea uno\naguja aqui\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Guia y aguja"}));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        auto *altPane = item(window->contentItem(), "altPane");
+        auto *altEditor = item(window->contentItem(), "altEditor");
+        auto *markupPane = item(window->contentItem(), "markupPane");
+        auto *markupArea = item(window->contentItem(), "markupArea");
+        auto *markupButton = item(window->contentItem(), "markupPreviewButton");
+        auto *splitButton = item(window->contentItem(), "splitViewButton");
+        QVERIFY(editor && altPane && altEditor && markupPane && markupArea && markupButton && splitButton);
+        QVERIFY(!altPane->isVisible());
+        QVERIFY(!markupPane->isVisible());
+
+        // Markdown renders inside Taller, and the button switches back to source.
+        QTRY_VERIFY(markupButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(markupButton, "clicked"));
+        QTRY_VERIFY(window->property("showMarkupPreview").toBool());
+        QTRY_VERIFY(markupPane->isVisible());
+        QVERIFY(markupArea->property("text").toString().contains("Demo"));
+        QVERIFY(QMetaObject::invokeMethod(markupButton, "clicked"));
+        QTRY_VERIFY(!window->property("showMarkupPreview").toBool());
+        QTRY_VERIFY(editor->isVisible());
+
+        // Ctrl+P opens the quick open palette; choosing a file opens it.
+        QVERIFY(QMetaObject::invokeMethod(window, "openQuickOpen"));
+        auto *quickOpen = window->findChild<QObject *>("quickOpenPalette");
+        QVERIFY(quickOpen);
+        QTRY_VERIFY(quickOpen->property("opened").toBool());
+        auto *quickField = quickOpen->findChild<QObject *>("quickOpenField");
+        auto *quickList = quickOpen->findChild<QObject *>("quickOpenList");
+        QVERIFY(quickField && quickList);
+        quickField->setProperty("text", "code.txt");
+        QTRY_COMPARE(quickList->property("count").toInt(), 1);
+        QVERIFY(QMetaObject::invokeMethod(window, "openQuickOpenSelection"));
+        QTRY_COMPARE(backend.currentFile(), QString("sub/code.txt"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("hola\n"));
+
+        // Ctrl+Shift+F searches every file and opens the hit at its line.
+        QVERIFY(QMetaObject::invokeMethod(window, "openRepoSearch"));
+        auto *searchDialog = window->findChild<QObject *>("repoSearchDialog");
+        QVERIFY(searchDialog);
+        QTRY_VERIFY(searchDialog->property("opened").toBool());
+        auto *searchField = searchDialog->findChild<QObject *>("repoSearchField");
+        auto *searchList = searchDialog->findChild<QObject *>("repoSearchList");
+        QVERIFY(searchField && searchList);
+        searchField->setProperty("text", "aguja");
+        QTRY_COMPARE(backend.searchResults().size(), 1);
+        QTRY_COMPARE(searchList->property("count").toInt(), 1);
+        QVERIFY(QMetaObject::invokeMethod(window, "openSearchResult",
+                                         Q_ARG(QVariant, QString("sub/aguja.txt")),
+                                         Q_ARG(QVariant, 2),
+                                         Q_ARG(QVariant, QString("aguja"))));
+        QTRY_COMPARE(backend.currentFile(), QString("sub/aguja.txt"));
+        QTRY_COMPARE(editor->property("selectedText").toString(), QString("aguja"));
+
+        // Split view opens a second file beside the first; single view is the default.
+        QVERIFY(!window->property("splitView").toBool());
+        QTRY_VERIFY(!searchDialog->property("visible").toBool());
+        QTest::qWait(100);
+        QTest::keyClick(window, Qt::Key_Backslash, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("splitView").toBool());
+        QTest::keyClick(window, Qt::Key_Backslash, Qt::ControlModifier);
+        QTRY_VERIFY(!window->property("splitView").toBool());
+        // A draft kept for another file is offered when the second pane opens it.
+        backend.saveDraft("guia.md", "# Demo\nBorrador del panel derecho\n");
+        QVERIFY(QMetaObject::invokeMethod(splitButton, "clicked"));
+        QTRY_VERIFY(window->property("splitView").toBool());
+        QTRY_VERIFY(altPane->isVisible());
+        auto *altBackend = window->property("altBackend").value<QObject *>();
+        QVERIFY(altBackend);
+        QTRY_VERIFY(!altBackend->property("currentFile").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(window, "selectAltFile",
+                                         Q_ARG(QVariant, QString("guia.md"))));
+        auto *draftDialog = window->findChild<QObject *>("draftDialog");
+        QVERIFY(draftDialog);
+        QTRY_VERIFY(draftDialog->property("opened").toBool());
+        auto *altRestoreButton = draftDialog->findChild<QObject *>("restoreDraftButton");
+        QVERIFY(altRestoreButton);
+        QVERIFY(QMetaObject::invokeMethod(altRestoreButton, "clicked"));
+        QTRY_COMPARE(altEditor->property("text").toString(),
+                     QString("# Demo\nBorrador del panel derecho\n"));
+        QTRY_VERIFY(window->property("altDirty").toBool());
+        QTRY_VERIFY(!draftDialog->property("opened").toBool());
+        altEditor->setProperty("text", "edicion en el panel derecho\n");
+        QTRY_VERIFY(window->property("altDirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "toggleSplitView"));
+        QTRY_VERIFY(!window->property("splitView").toBool());
+        QTRY_VERIFY(!altPane->isVisible());
+        QCOMPARE(backend.currentFile(), QString("sub/aguja.txt"));
+        // Turning split view on again keeps the edits in the second pane.
+        QVERIFY(QMetaObject::invokeMethod(window, "toggleSplitView"));
+        QTRY_VERIFY(window->property("splitView").toBool());
+        QTRY_VERIFY(window->property("altDirty").toBool());
+        QCOMPARE(altEditor->property("text").toString(), QString("edicion en el panel derecho\n"));
+        altEditor->setProperty("text", altBackend->property("fileContent").toString());
+        QTRY_VERIFY(!window->property("altDirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "toggleSplitView"));
+        QTRY_VERIFY(!window->property("splitView").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowRecoversDraftsWatchesDiskAndControlsPdfs() {
+        QTemporaryDir dir, drafts;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(makeSamplePdf(repo + "/documento.pdf"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "PDF"}));
+        EnvGuard draftGuard("TALLER_DRAFT_DIR");
+        draftGuard.set(drafts.path().toUtf8());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+        QTRY_VERIFY(backend.files().contains("README.md"));
+        backend.saveDraft("README.md", "# Demo\nBorrador recuperado\n");
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+        auto *draftDialog = window->findChild<QObject *>("draftDialog");
+        QVERIFY(draftDialog);
+        QTRY_VERIFY(draftDialog->property("opened").toBool());
+        auto *restoreButton = draftDialog->findChild<QObject *>("restoreDraftButton");
+        QVERIFY(restoreButton);
+        QVERIFY(QMetaObject::invokeMethod(restoreButton, "clicked"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\nBorrador recuperado\n"));
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QTRY_VERIFY(!draftDialog->property("opened").toBool());
+        QTRY_VERIFY(QMetaObject::invokeMethod(window, "saveCurrent"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+        QVERIFY(!backend.hasDraft("README.md"));
+        QFile saved(repo + "/README.md");
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(saved.readAll()), QString("# Demo\nBorrador recuperado\n"));
+
+        // A dirty editor keeps its local text when the file changes on disk.
+        editor->setProperty("text", "# Demo\nLocal sin guardar\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(write(repo + "/README.md", "# Demo\nExterno\n"));
+        QTRY_VERIFY(backend.diskChanged());
+        auto *banner = item(window->contentItem(), "diskBanner");
+        auto *reloadButton = item(window->contentItem(), "diskReloadButton");
+        auto *keepButton = item(window->contentItem(), "diskKeepButton");
+        QVERIFY(banner && reloadButton && keepButton);
+        QTRY_VERIFY(banner->isVisible());
+        QTRY_VERIFY(keepButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(keepButton, "clicked"));
+        QTRY_VERIFY(!backend.diskChanged());
+        QCOMPARE(editor->property("text").toString(), QString("# Demo\nLocal sin guardar\n"));
+        QVERIFY(window->property("dirty").toBool());
+
+        QVERIFY(write(repo + "/README.md", "# Demo\nExterno dos\n"));
+        QTRY_VERIFY(backend.diskChanged());
+        QTRY_VERIFY(banner->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(reloadButton, "clicked"));
+        QTRY_VERIFY(!backend.diskChanged());
+        QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\nExterno dos\n"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+
+        // PDF search, copy and rotate live in the preview toolbar.
+        QVERIFY(QMetaObject::invokeMethod(window, "selectFile", Q_ARG(QVariant, QString("documento.pdf"))));
+        QTRY_COMPARE(backend.pdfPageCount(), 2);
+        QTRY_VERIFY(!backend.pdfLoading());
+        auto *previewImage = item(window->contentItem(), "previewImage");
+        auto *rotateButton = item(window->contentItem(), "pdfRotateButton");
+        auto *copyButton = item(window->contentItem(), "pdfCopyButton");
+        auto *pdfSearch = item(window->contentItem(), "pdfSearchField");
+        auto *matchLabel = item(window->contentItem(), "pdfMatchLabel");
+        auto *prevMatch = item(window->contentItem(), "pdfPrevMatchButton");
+        auto *nextMatch = item(window->contentItem(), "pdfNextMatchButton");
+        QVERIFY(previewImage && rotateButton && copyButton && pdfSearch && matchLabel
+                && prevMatch && nextMatch);
+        QVERIFY(QMetaObject::invokeMethod(rotateButton, "clicked"));
+        QTRY_COMPARE(backend.pdfRotation(), 90);
+        QTRY_COMPARE(previewImage->property("rotation").toInt(), 90);
+
+        pdfSearch->setProperty("text", "Segunda");
+        QTRY_VERIFY(!backend.pdfSearching());
+        QTRY_COMPARE(backend.pdfMatches().size(), 1);
+        QTRY_COMPARE(backend.pdfPage(), 1);
+        QTRY_VERIFY(!backend.pdfLoading());
+        QTRY_COMPARE(matchLabel->property("text").toString(), QString("1 / 1"));
+        QVERIFY(QMetaObject::invokeMethod(copyButton, "clicked"));
+        QTRY_VERIFY(backend.message().contains("Copied the text of page 2."));
+        if (QClipboard *clipboard = QGuiApplication::clipboard())
+            QVERIFY(clipboard->text().contains("Segunda"));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowStagesDiffsReviewsHistoryAndResolvesConflicts() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/historial.txt", "uno\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Segundo commit"}));
+        QVERIFY(write(repo + "/README.md", "# Demo\nCambio local\n"));
+        QVERIFY(write(repo + "/sub/code.txt", "hola\nCambio local\n"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *changesLabel = item(window->contentItem(), "changesLabel");
+        QVERIFY(changesLabel);
+        QTRY_COMPARE(changesLabel->property("text").toString(), QString("2 changed files"));
+
+        // Per-file stage, unstage, stage all and discard controls exist.
+        auto *stageButton = item(window->contentItem(), "stageFileButton");
+        auto *discardButton = item(window->contentItem(), "discardFileButton");
+        auto *stageAllButton = item(window->contentItem(), "stageAllButton");
+        auto *unstageAllButton = item(window->contentItem(), "unstageAllButton");
+        QTRY_VERIFY(stageButton && discardButton && stageAllButton && unstageAllButton);
+        QVERIFY(QMetaObject::invokeMethod(stageButton, "clicked"));
+        QTRY_VERIFY(backend.hasStaged());
+        QVERIFY(QMetaObject::invokeMethod(unstageAllButton, "clicked"));
+        QTRY_VERIFY(!backend.hasStaged());
+        QVERIFY(QMetaObject::invokeMethod(stageAllButton, "clicked"));
+        QTRY_VERIFY(backend.hasStaged());
+        discardButton = item(window->contentItem(), "discardFileButton");
+        QVERIFY(discardButton);
+        QVERIFY(QMetaObject::invokeMethod(discardButton, "clicked"));
+        auto *confirmDiscard = window->findChild<QObject *>("confirmDiscardDialog");
+        QVERIFY(confirmDiscard);
+        QTRY_VERIFY(confirmDiscard->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirmDiscard->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(unstageAllButton, "clicked"));
+        QTRY_VERIFY(!backend.hasStaged());
+
+        // The diff has line numbers and switches to side-by-side rows.
+        QVERIFY(QMetaObject::invokeMethod(&backend, "showDiff",
+                                          Q_ARG(QString, QString("README.md"))));
+        QTRY_VERIFY(!backend.diffLines().isEmpty());
+        auto *diffArea = item(window->contentItem(), "diffArea");
+        auto *lineNumbers = item(window->contentItem(), "diffLineNumbers");
+        auto *diffMode = item(window->contentItem(), "diffModeButton");
+        auto *sideList = item(window->contentItem(), "diffSideBySideList");
+        QVERIFY(diffArea && lineNumbers && diffMode && sideList);
+        QTRY_VERIFY(diffArea->property("text").toString().contains("Cambio local"));
+        QVERIFY(!lineNumbers->property("text").toString().trimmed().isEmpty());
+        QVERIFY(!sideList->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(diffMode, "clicked"));
+        QTRY_VERIFY(window->property("diffSideBySide").toBool());
+        QTRY_VERIFY(sideList->isVisible());
+        QTRY_VERIFY(!backend.diffRows().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(diffMode, "clicked"));
+        QTRY_VERIFY(!window->property("diffSideBySide").toBool());
+        QTRY_VERIFY(!sideList->isVisible());
+
+        // History: clicking a commit is shown through showCommit, with safe
+        // amend and undo actions behind dialogs.
+        window->setProperty("dockTab", 1);
+        auto *historyList = item(window->contentItem(), "historyList");
+        QVERIFY(historyList);
+        QTRY_VERIFY(historyList->property("count").toInt() >= 2);
+        const QString hash = backend.commits().at(0).toMap().value("hash").toString();
+        backend.showCommit(hash);
+        auto *detail = item(window->contentItem(), "commitDetailArea");
+        QVERIFY(detail);
+        QTRY_VERIFY(detail->property("text").toString().contains("Segundo commit"));
+        QVERIFY(detail->property("text").toString().contains("historial.txt"));
+        auto *closeCommitButton = item(window->contentItem(), "closeCommitButton");
+        QVERIFY(closeCommitButton);
+        QVERIFY(QMetaObject::invokeMethod(closeCommitButton, "clicked"));
+        QTRY_VERIFY(backend.commitDetailHash().isEmpty());
+
+        auto *amendButton = item(window->contentItem(), "amendCommitButton");
+        auto *undoButton = item(window->contentItem(), "undoCommitButton");
+        QVERIFY(amendButton && undoButton);
+        QVERIFY(QMetaObject::invokeMethod(amendButton, "clicked"));
+        auto *amendDialog = window->findChild<QObject *>("amendDialog");
+        QVERIFY(amendDialog);
+        QTRY_VERIFY(amendDialog->property("opened").toBool());
+        auto *amendField = amendDialog->findChild<QObject *>("amendField");
+        QVERIFY(amendField);
+        QCOMPARE(amendField->property("text").toString(), QString("Segundo commit"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!amendDialog->property("visible").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(undoButton, "clicked"));
+        auto *confirmUndo = window->findChild<QObject *>("confirmUndoDialog");
+        QVERIFY(confirmUndo);
+        QTRY_VERIFY(confirmUndo->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirmUndo->property("visible").toBool());
+
+        // A real merge conflict is resolved from the Changes tab.
+        QVERIFY(runGit(repo, {"checkout", "--", "."}));
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().isEmpty());
+        QVERIFY(runGit(repo, {"checkout", "-b", "conflictiva"}));
+        QVERIFY(write(repo + "/README.md", "# Conflicto rama\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Rama conflictiva"}));
+        QVERIFY(runGit(repo, {"checkout", "main"}));
+        QVERIFY(write(repo + "/README.md", "# Conflicto main\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Main conflictivo"}));
+        QVERIFY(!runGit(repo, {"merge", "conflictiva"}));
+        backend.refresh();
+        QTRY_VERIFY(backend.mergeInProgress());
+        QTRY_VERIFY(backend.conflictPaths().contains("README.md"));
+        QTRY_COMPARE(window->property("dockTab").toInt(), 0);
+        auto *mergeBanner = item(window->contentItem(), "mergeBanner");
+        auto *resolveButton = item(window->contentItem(), "resolveConflictButton");
+        QVERIFY(mergeBanner && resolveButton);
+        QTRY_VERIFY(mergeBanner->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(resolveButton, "clicked"));
+        auto *conflictDialog = window->findChild<QObject *>("conflictDialog");
+        QVERIFY(conflictDialog);
+        QTRY_VERIFY(conflictDialog->property("opened").toBool());
+        auto *conflictContent = conflictDialog->findChild<QObject *>("conflictContentArea");
+        auto *bothButton = conflictDialog->findChild<QObject *>("conflictBothButton");
+        QVERIFY(conflictContent && bothButton);
+        QVERIFY(conflictContent->property("text").toString().contains("<<<<<<<"));
+        QVERIFY(QMetaObject::invokeMethod(bothButton, "clicked"));
+        QTRY_VERIFY(backend.conflictPaths().isEmpty());
+        auto *continueButton = item(window->contentItem(), "continueMergeButton");
+        QVERIFY(continueButton);
+        QTRY_VERIFY(continueButton->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(continueButton, "clicked"));
+        QTRY_VERIFY(!backend.mergeInProgress());
+        QFile merged(repo + "/README.md");
+        QVERIFY(merged.open(QIODevice::ReadOnly));
+        const QString mergedText = QString::fromUtf8(merged.readAll());
+        QVERIFY(mergedText.contains("# Conflicto main"));
+        QVERIFY(mergedText.contains("# Conflicto rama"));
+        QVERIFY(!mergedText.contains("<<<<<<<"));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

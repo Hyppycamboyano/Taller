@@ -1,17 +1,21 @@
 #include "backend.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QMimeDatabase>
 #include <QMimeType>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTextDocument>
 #include <QUrl>
 
 namespace {
@@ -52,6 +56,212 @@ QString previewKindForFile(const QString &path) {
     return QStringLiteral("text");
 }
 
+QString markupKindForFile(const QString &path, const QString &fileKind) {
+    if (fileKind != QLatin1String("text"))
+        return {};
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == QLatin1String("md") || suffix == QLatin1String("markdown"))
+        return QStringLiteral("markdown");
+    if (suffix == QLatin1String("html") || suffix == QLatin1String("htm"))
+        return QStringLiteral("html");
+    return {};
+}
+
+bool conflictStatus(const QString &status) {
+    static const QStringList conflicts{"DD", "AU", "UD", "UA", "DU", "AA", "UU"};
+    return conflicts.contains(status);
+}
+
+bool isDiffHeader(const QString &line) {
+    return line.startsWith(QLatin1String("diff --git ")) || line.startsWith(QLatin1String("index "))
+           || line.startsWith(QLatin1String("--- ")) || line.startsWith(QLatin1String("+++ "))
+           || line.startsWith(QLatin1String("new file mode")) || line.startsWith(QLatin1String("deleted file mode"))
+           || line.startsWith(QLatin1String("old mode")) || line.startsWith(QLatin1String("new mode"))
+           || line.startsWith(QLatin1String("similarity index")) || line.startsWith(QLatin1String("rename from"))
+           || line.startsWith(QLatin1String("rename to")) || line.startsWith(QLatin1String("Binary files "));
+}
+
+// Unified diff lines keep both line numbers, so the Changes tab can show them
+// beside the code instead of only coloring the raw patch.
+QVariantList parseDiffLines(const QString &text) {
+    QVariantList rows;
+    if (text.isEmpty())
+        return rows;
+    QStringList lines = text.split('\n');
+    if (!lines.isEmpty() && lines.last().isEmpty())
+        lines.removeLast();
+    static const QRegularExpression hunk(QStringLiteral("^@@ -(\\d+)(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@(.*)$"));
+    int oldLine = 0, newLine = 0;
+    for (const QString &line : lines) {
+        QVariantMap row;
+        row["text"] = line;
+        if (line.startsWith(QLatin1String("@@"))) {
+            const QRegularExpressionMatch match = hunk.match(line);
+            oldLine = match.hasMatch() ? match.captured(1).toInt() : 0;
+            newLine = match.hasMatch() ? match.captured(2).toInt() : 0;
+            row["kind"] = "hunk";
+            row["oldLine"] = oldLine;
+            row["newLine"] = newLine;
+        } else if (isDiffHeader(line)) {
+            row["kind"] = "header";
+            row["oldLine"] = 0;
+            row["newLine"] = 0;
+        } else if (line.startsWith('+')) {
+            row["kind"] = "add";
+            row["oldLine"] = 0;
+            row["newLine"] = ++newLine;
+            row["text"] = line.mid(1);
+        } else if (line.startsWith('-')) {
+            row["kind"] = "del";
+            row["oldLine"] = ++oldLine;
+            row["newLine"] = 0;
+            row["text"] = line.mid(1);
+        } else if (line.startsWith("\\")) {
+            row["kind"] = "header";
+            row["oldLine"] = 0;
+            row["newLine"] = 0;
+        } else {
+            row["kind"] = "context";
+            row["oldLine"] = ++oldLine;
+            row["newLine"] = ++newLine;
+            row["text"] = line.startsWith(' ') ? line.mid(1) : line;
+        }
+        rows << row;
+    }
+    return rows;
+}
+
+// Side-by-side rows pair each run of deletions with the additions that replace
+// them; context lines share the same text on both sides.
+QVariantList parseDiffRows(const QString &text) {
+    QVariantList rows;
+    if (text.isEmpty())
+        return rows;
+    QStringList lines = text.split('\n');
+    if (!lines.isEmpty() && lines.last().isEmpty())
+        lines.removeLast();
+    static const QRegularExpression hunk(QStringLiteral("^@@ -(\\d+)(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@(.*)$"));
+    int oldLine = 0, newLine = 0;
+    QVariantList pendingDeletes, pendingAdds;
+    auto headerRow = [&rows](const QString &value) {
+        QVariantMap row;
+        row["header"] = true;
+        row["headerText"] = value;
+        rows << row;
+    };
+    auto flushPending = [&] {
+        const int count = qMax(pendingDeletes.size(), pendingAdds.size());
+        for (int i = 0; i < count; ++i) {
+            QVariantMap row;
+            if (i < pendingDeletes.size()) {
+                const QVariantMap left = pendingDeletes.at(i).toMap();
+                row["leftKind"] = "del";
+                row["leftLine"] = left.value("line");
+                row["leftText"] = left.value("text");
+            } else {
+                row["leftKind"] = "empty";
+                row["leftLine"] = 0;
+                row["leftText"] = QString();
+            }
+            if (i < pendingAdds.size()) {
+                const QVariantMap right = pendingAdds.at(i).toMap();
+                row["rightKind"] = "add";
+                row["rightLine"] = right.value("line");
+                row["rightText"] = right.value("text");
+            } else {
+                row["rightKind"] = "empty";
+                row["rightLine"] = 0;
+                row["rightText"] = QString();
+            }
+            row["header"] = false;
+            rows << row;
+        }
+        pendingDeletes.clear();
+        pendingAdds.clear();
+    };
+    for (const QString &line : lines) {
+        if (line.startsWith(QLatin1String("@@"))) {
+            flushPending();
+            const QRegularExpressionMatch match = hunk.match(line);
+            oldLine = match.hasMatch() ? match.captured(1).toInt() : 0;
+            newLine = match.hasMatch() ? match.captured(2).toInt() : 0;
+            headerRow(line);
+        } else if (isDiffHeader(line) || line.startsWith("\\")) {
+            flushPending();
+            headerRow(line);
+        } else if (line.startsWith('+')) {
+            QVariantMap add;
+            add["line"] = ++newLine;
+            add["text"] = line.mid(1);
+            pendingAdds << add;
+        } else if (line.startsWith('-')) {
+            QVariantMap del;
+            del["line"] = ++oldLine;
+            del["text"] = line.mid(1);
+            pendingDeletes << del;
+        } else {
+            flushPending();
+            const QString value = line.startsWith(' ') ? line.mid(1) : line;
+            QVariantMap row;
+            row["header"] = false;
+            row["leftKind"] = "context";
+            row["leftLine"] = ++oldLine;
+            row["leftText"] = value;
+            row["rightKind"] = "context";
+            row["rightLine"] = ++newLine;
+            row["rightText"] = value;
+            rows << row;
+        }
+    }
+    flushPending();
+    return rows;
+}
+
+// Keeps both sides of every conflict block, without the marker lines.
+QString keepBothConflictSides(const QString &text) {
+    QStringList output, ours, theirs;
+    bool inOurs = false, inBase = false, inTheirs = false;
+    const QStringList lines = text.split('\n');
+    for (const QString &line : lines) {
+        if (line.startsWith(QLatin1String("<<<<<<<"))) {
+            inOurs = true;
+            inBase = false;
+            inTheirs = false;
+            ours.clear();
+            theirs.clear();
+        } else if (line.startsWith(QLatin1String("======="))) {
+            if (inOurs) {
+                inOurs = false;
+                inTheirs = true;
+            } else if (inBase) {
+                inBase = false;
+                inTheirs = true;
+            } else if (!inTheirs) {
+                output << line;
+            }
+        } else if (inOurs && line.startsWith(QLatin1String("|||||||"))) {
+            inOurs = false;
+            inBase = true;
+        } else if (inOurs) {
+            ours << line;
+        } else if (inBase) {
+            // The common ancestor is informational; keep our and their sides.
+        } else if (inTheirs) {
+            if (line.startsWith(QLatin1String(">>>>>>>"))) {
+                output << ours << theirs;
+                inTheirs = false;
+            } else {
+                theirs << line;
+            }
+        } else {
+            output << line;
+        }
+    }
+    if (inOurs || inBase || inTheirs)
+        return text;
+    return output.join('\n');
+}
+
 } // namespace
 
 Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
@@ -74,11 +284,25 @@ Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
     m_watchTimer.setSingleShot(true);
     m_watchTimer.setInterval(300);
     connect(&m_watchTimer, &QTimer::timeout, this, &Backend::refresh);
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &) {
+    // The open file can change from opencode, a script or another editor. The
+    // short delay lets an atomic save finish before the file is read back.
+    m_currentWatchTimer.setSingleShot(true);
+    m_currentWatchTimer.setInterval(180);
+    connect(&m_currentWatchTimer, &QTimer::timeout, this, &Backend::checkCurrentFileOnDisk);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
+        if (!m_watchedFilePath.isEmpty() && path == m_watchedFilePath) {
+            m_currentWatchTimer.start();
+            // Atomic saves replace the inode, so re-arm the watch on the new file.
+            watchCurrentFile();
+        }
         watchRepo();
         m_watchTimer.start();
     });
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &path) {
+        if (!m_watchedFileDir.isEmpty() && path == m_watchedFileDir) {
+            m_currentWatchTimer.start();
+            watchCurrentFile();
+        }
         watchRepo();
         m_watchTimer.start();
     });
@@ -88,10 +312,14 @@ Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
 
 Backend::~Backend() {
     stopPdfProcess();
-    if (m_scriptProcess) {
-        m_scriptProcess->disconnect(this);
-        m_scriptProcess->kill();
-        m_scriptProcess->waitForFinished(1000);
+    stopPdfAuxProcess();
+    const auto processes = findChildren<QProcess *>();
+    for (QProcess *process : processes) {
+        if (process->state() == QProcess::NotRunning)
+            continue;
+        process->disconnect(this);
+        process->kill();
+        process->waitForFinished(1000);
     }
 }
 
@@ -117,13 +345,135 @@ void Backend::watchRepo() {
     if (!validRepo())
         return;
     const QString git = m_repoPath + "/.git";
-    const QStringList wanted{git + "/HEAD", git + "/index", git + "/logs/HEAD"};
+    const QStringList wanted{git + "/HEAD", git + "/index", git + "/logs/HEAD", git + "/MERGE_HEAD"};
     for (const QString &path : wanted)
         if (QFileInfo::exists(path) && !m_watcher.files().contains(path))
             m_watcher.addPath(path);
     const QString refs = git + "/refs/heads";
     if (QFileInfo::exists(refs) && !m_watcher.directories().contains(refs))
         m_watcher.addPath(refs);
+}
+
+QString Backend::currentFilePath() const {
+    return m_externalPath.isEmpty() ? m_repoPath + "/" + m_currentFile : m_externalPath;
+}
+
+QString Backend::markupKind() const {
+    return markupKindForFile(m_currentFile, m_currentFileKind);
+}
+
+void Backend::watchCurrentFile() {
+    if (!m_watchedFilePath.isEmpty() || !m_watchedFileDir.isEmpty()) {
+        QStringList remove;
+        if (!m_watchedFilePath.isEmpty() && m_watcher.files().contains(m_watchedFilePath))
+            remove << m_watchedFilePath;
+        if (!m_watchedFileDir.isEmpty() && m_watcher.directories().contains(m_watchedFileDir))
+            remove << m_watchedFileDir;
+        if (!remove.isEmpty())
+            m_watcher.removePaths(remove);
+        m_watchedFilePath.clear();
+        m_watchedFileDir.clear();
+    }
+    if (m_currentFile.isEmpty())
+        return;
+    const QString full = currentFilePath();
+    m_watchedFileDir = QFileInfo(full).absolutePath();
+    if (QFileInfo::exists(m_watchedFileDir) && !m_watcher.directories().contains(m_watchedFileDir))
+        m_watcher.addPath(m_watchedFileDir);
+    if (QFileInfo::exists(full)) {
+        if (!m_watcher.files().contains(full))
+            m_watcher.addPath(full);
+        m_watchedFilePath = full;
+    }
+}
+
+void Backend::setDiskState(bool changed, bool missing) {
+    if (changed == m_diskChanged && missing == m_diskMissing)
+        return;
+    m_diskChanged = changed;
+    m_diskMissing = missing;
+    emit diskChangedChanged();
+}
+
+void Backend::dismissDiskChange() {
+    setDiskState(false, false);
+}
+
+void Backend::checkCurrentFileOnDisk() {
+    if (m_currentFile.isEmpty())
+        return;
+    const QString full = currentFilePath();
+    const QFileInfo info(full);
+    if (!info.exists() || !info.isFile()) {
+        setDiskState(true, true);
+        return;
+    }
+    bool changed = false;
+    if (m_currentFileKind == "text") {
+        QFile file(full);
+        if (file.open(QIODevice::ReadOnly)) {
+            const QByteArray data = file.readAll();
+            changed = data.contains('\0') || QString::fromUtf8(data) != m_fileContent;
+        }
+    } else {
+        const QString stamp = QString::number(info.size()) + ":"
+                              + QString::number(info.lastModified().toMSecsSinceEpoch());
+        changed = stamp != m_diskStamp;
+    }
+    if (changed)
+        setDiskState(true, false);
+}
+
+QString Backend::draftRoot() const {
+    const QString override = qEnvironmentVariable("TALLER_DRAFT_DIR");
+    if (!override.isEmpty())
+        return override;
+    if (m_settings)
+        return QFileInfo(m_settings->fileName()).absolutePath() + "/drafts";
+    const QByteArray hash = QCryptographicHash::hash(m_repoPath.toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
+    return QDir::tempPath() + "/taller-drafts-" + QString::fromLatin1(hash);
+}
+
+QString Backend::draftFileFor(const QString &path) const {
+    const QByteArray repoHash = QCryptographicHash::hash(m_repoPath.toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
+    const QByteArray pathHash = QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha1).toHex();
+    return draftRoot() + "/" + QString::fromLatin1(repoHash) + "/" + QString::fromLatin1(pathHash) + ".txt";
+}
+
+QString Backend::draftFor(const QString &path) const {
+    if (path.isEmpty() || QDir::isAbsolutePath(path))
+        return {};
+    QFile file(draftFileFor(path));
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromUtf8(file.readAll());
+}
+
+bool Backend::hasDraft(const QString &path) const {
+    return !path.isEmpty() && !QDir::isAbsolutePath(path) && QFileInfo::exists(draftFileFor(path));
+}
+
+void Backend::saveDraft(const QString &path, const QString &text) {
+    if (path.isEmpty() || QDir::isAbsolutePath(path))
+        return;
+    const QString filePath = draftFileFor(path);
+    if (!QDir().mkpath(QFileInfo(filePath).absolutePath()))
+        return;
+    QSaveFile file(filePath);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    const QByteArray data = text.toUtf8();
+    if (file.write(data) == data.size())
+        file.commit();
+}
+
+void Backend::discardDraft(const QString &path) {
+    if (path.isEmpty() || QDir::isAbsolutePath(path))
+        return;
+    const QString filePath = draftFileFor(path);
+    if (QFileInfo::exists(filePath))
+        QFile::remove(filePath);
 }
 
 QString Backend::message() const {
@@ -151,6 +501,8 @@ QVariantMap Backend::savedUi() const {
     ui["windowY"] = -1;
     ui["sidebarWidth"] = 280;
     ui["changesHeight"] = 220;
+    ui["splitView"] = false;
+    ui["diffSideBySide"] = false;
     if (m_settings) {
         m_settings->beginGroup("ui");
         for (auto it = ui.begin(); it != ui.end(); ++it) {
@@ -224,12 +576,26 @@ QString Backend::defaultFileToOpen() const {
     return m_files.value(0);
 }
 
+QObject *Backend::createSecondary() {
+    return new Backend(m_repoPath, this);
+}
+
 void Backend::setDiff(const QString &path, const QString &text) {
     if (path == m_diffPath && text == m_diffText)
         return;
     m_diffPath = path;
     m_diffText = text;
+    m_diffLines = parseDiffLines(text);
+    m_diffRows = parseDiffRows(text);
     emit diffChanged();
+}
+
+void Backend::updateMergeState() {
+    const bool merging = QFileInfo::exists(m_repoPath + "/.git/MERGE_HEAD");
+    if (merging == m_mergeInProgress)
+        return;
+    m_mergeInProgress = merging;
+    emit stateChanged();
 }
 
 void Backend::runGit(const QStringList &args, GitDone done) {
@@ -275,6 +641,7 @@ void Backend::updateDerivedFiles() {
 
 void Backend::refresh() {
     const int generation = ++m_generation;
+    updateMergeState();
     if (!validRepo()) {
         const bool hadFiles = !m_files.isEmpty(), hadChanges = !m_changes.isEmpty();
         m_files.clear();
@@ -283,10 +650,13 @@ void Backend::refresh() {
         m_changedPaths.clear();
         m_changeList.clear();
         m_untrackedPaths.clear();
-        if (hadFiles || hadChanges) {
+        const bool hadConflicts = !m_conflictPaths.isEmpty() || m_hasStaged;
+        m_conflictPaths.clear();
+        m_hasStaged = false;
+        if (hadFiles || hadChanges)
             emit filesChanged();
+        if (hadFiles || hadChanges || hadConflicts)
             emit changesChanged();
-        }
         setDiff({}, {});
         const bool hadState = !m_branch.isEmpty() || !m_upstream.isEmpty() || m_ahead != 0 || m_behind != 0
                               || !m_branches.isEmpty() || !m_commits.isEmpty();
@@ -342,8 +712,16 @@ void Backend::refresh() {
         }
     });
     runGit({"log", "-n", "40", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar"}, [this, generation](int code, const QByteArray &out, const QString &) {
-        if (code != 0 || generation != m_generation)
+        if (generation != m_generation)
             return;
+        if (code != 0) {
+            // A repository whose only commit was undone has no HEAD yet.
+            if (!m_commits.isEmpty()) {
+                m_commits.clear();
+                emit historyChanged();
+            }
+            return;
+        }
         QVariantList list;
         const QString text = QString::fromUtf8(out);
         for (const QString &line : text.split('\n', Qt::SkipEmptyParts)) {
@@ -367,8 +745,9 @@ void Backend::refresh() {
 void Backend::parseStatus(const QString &text) {
     QString branch, upstream;
     int ahead = 0, behind = 0;
-    QStringList changes, paths, untracked;
+    QStringList changes, paths, untracked, conflicts;
     QVariantList changeList;
+    bool hasStaged = false;
 
     const QStringList lines = text.split('\n', Qt::SkipEmptyParts);
     for (QString line : lines) {
@@ -409,12 +788,24 @@ void Backend::parseStatus(const QString &text) {
             changes << line;
             if (!path.isEmpty()) {
                 paths << path;
-                if (status == "??")
+                const bool isUntracked = status == "??";
+                const bool isConflict = conflictStatus(status);
+                const bool staged = !isUntracked && !isConflict && !status.at(0).isSpace()
+                                    && status.at(0) != '?';
+                const bool unstaged = isConflict || isUntracked || status.at(1) != ' ';
+                if (isUntracked)
                     untracked << path;
+                if (isConflict)
+                    conflicts << path;
+                if (staged)
+                    hasStaged = true;
                 QVariantMap item;
                 item["path"] = path;
                 item["status"] = status.trimmed().isEmpty() ? QString("M") : status.trimmed();
                 item["line"] = line;
+                item["staged"] = staged;
+                item["unstaged"] = unstaged;
+                item["conflict"] = isConflict;
                 changeList << item;
             }
         }
@@ -428,10 +819,13 @@ void Backend::parseStatus(const QString &text) {
         emit stateChanged();
     }
     m_untrackedPaths = untracked;
-    if (changes != m_changes || paths != m_changedPaths || changeList != m_changeList) {
+    if (changes != m_changes || paths != m_changedPaths || changeList != m_changeList
+        || conflicts != m_conflictPaths || hasStaged != m_hasStaged) {
         m_changes = changes;
         m_changedPaths = paths;
         m_changeList = changeList;
+        m_conflictPaths = conflicts;
+        m_hasStaged = hasStaged;
         emit changesChanged();
     }
     if (!m_diffPath.isEmpty() && !m_changedPaths.contains(m_diffPath)) {
@@ -507,6 +901,358 @@ void Backend::showDiff(const QString &path) {
     refreshDiff();
 }
 
+void Backend::searchRepository(const QString &query, bool matchCase) {
+    const int generation = ++m_searchGeneration;
+    const QString term = query;
+    if (term.isEmpty()) {
+        const bool had = !m_searchResults.isEmpty() || m_searchRunning || !m_searchError.isEmpty();
+        m_searchResults.clear();
+        m_searchRunning = false;
+        m_searchError.clear();
+        if (had)
+            emit searchChanged();
+        return;
+    }
+    if (!validRepo()) {
+        m_searchResults.clear();
+        m_searchRunning = false;
+        m_searchError = tr("Not a git repository.");
+        emit searchChanged();
+        return;
+    }
+    m_searchRunning = true;
+    m_searchError.clear();
+    m_searchResults.clear();
+    emit searchChanged();
+    QStringList args{"grep", "-n", "-I", "-F", "--untracked", "--no-color"};
+    if (!matchCase)
+        args << "-i";
+    args << "-e" << term;
+    runGit(args, [this, generation](int code, const QByteArray &out, const QString &err) {
+        if (generation != m_searchGeneration)
+            return;
+        m_searchRunning = false;
+        if (code == 1) {
+            m_searchResults.clear();
+            m_searchError.clear();
+            emit searchChanged();
+            return;
+        }
+        if (code != 0) {
+            m_searchResults.clear();
+            m_searchError = err.isEmpty() ? QString::fromUtf8(out).trimmed() : err;
+            emit searchChanged();
+            return;
+        }
+        QVariantList results;
+        for (const QString &line : QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts)) {
+            const int first = line.indexOf(':');
+            if (first <= 0)
+                continue;
+            const int second = line.indexOf(':', first + 1);
+            if (second <= first)
+                continue;
+            bool ok = false;
+            const int lineNumber = line.mid(first + 1, second - first - 1).toInt(&ok);
+            if (!ok)
+                continue;
+            QVariantMap entry;
+            entry["path"] = line.left(first);
+            entry["line"] = lineNumber;
+            entry["text"] = line.mid(second + 1);
+            results << entry;
+            if (results.size() >= 400)
+                break;
+        }
+        m_searchResults = results;
+        m_searchError.clear();
+        emit searchChanged();
+    });
+}
+
+QString Backend::conflictContent(const QString &path) const {
+    QString clean;
+    if (!validRelativePath(path, &clean))
+        return {};
+    QFile file(m_repoPath + "/" + clean);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromUtf8(file.readAll());
+}
+
+void Backend::resolveConflict(const QString &path, const QString &strategy) {
+    if (!validRepo())
+        return;
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        setMessage(trSource("Invalid path: %1"), {path});
+        return;
+    }
+    if (!m_conflictPaths.contains(clean)) {
+        setMessage(trSource("%1 has no conflict."), {clean});
+        return;
+    }
+    if (strategy == "both") {
+        const QString merged = keepBothConflictSides(conflictContent(clean));
+        QSaveFile file(m_repoPath + "/" + clean);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly)) {
+            setMessage(trSource("Could not write %1."), {clean});
+            return;
+        }
+        const QByteArray data = merged.toUtf8();
+        if (file.write(data) != data.size() || !file.commit()) {
+            setMessage(trSource("Could not write %1."), {clean});
+            return;
+        }
+        runGit({"add", "--", clean}, [this, clean](int code, const QByteArray &, const QString &err) {
+            if (code != 0) {
+                setMessage(trSource("Could not mark %1 as resolved: %2"), {clean, err});
+                return;
+            }
+            setMessage(trSource("Resolved %1"), {clean});
+            if (m_currentFile == clean)
+                reloadCurrent();
+            refresh();
+        });
+        return;
+    }
+    if (strategy != "ours" && strategy != "theirs") {
+        setMessage(trSource("Unknown conflict choice: %1"), {strategy});
+        return;
+    }
+    const QString flag = strategy == "ours" ? "--ours" : "--theirs";
+    runGit({"checkout", flag, "--", clean}, [this, clean, flag](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not resolve %1: %2"), {clean, err});
+            return;
+        }
+        runGit({"add", "--", clean}, [this, clean](int addCode, const QByteArray &, const QString &addErr) {
+            if (addCode != 0) {
+                setMessage(trSource("Could not mark %1 as resolved: %2"), {clean, addErr});
+                return;
+            }
+            setMessage(trSource("Resolved %1"), {clean});
+            if (m_currentFile == clean)
+                reloadCurrent();
+            refresh();
+        });
+    });
+}
+
+void Backend::continueMerge() {
+    if (!validRepo())
+        return;
+    if (!m_mergeInProgress) {
+        setMessage(trSource("No merge is in progress."));
+        return;
+    }
+    if (!m_conflictPaths.isEmpty()) {
+        setMessage(trSource("Resolve the remaining conflicts first."));
+        return;
+    }
+    setMessage(trSource("Finishing the merge…"));
+    runGit({"commit", "--no-edit"}, [this](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not finish the merge: %1"), {err});
+            emit operationFinished("merge", false);
+            return;
+        }
+        setMessage(trSource("Merge completed."));
+        emit operationFinished("merge", true);
+        refresh();
+    });
+}
+
+void Backend::abortMerge() {
+    if (!validRepo())
+        return;
+    setMessage(trSource("Aborting the merge…"));
+    runGit({"merge", "--abort"}, [this](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not abort the merge: %1"), {err});
+            emit operationFinished("merge", false);
+            return;
+        }
+        setMessage(trSource("Merge aborted."));
+        emit operationFinished("merge", true);
+        if (!m_currentFile.isEmpty())
+            reloadCurrent();
+        refresh();
+    });
+}
+
+void Backend::showCommit(const QString &hash) {
+    const QString clean = hash.trimmed();
+    static const QRegularExpression valid(QStringLiteral("^[0-9a-fA-F]{4,40}$"));
+    if (!validRepo() || !valid.match(clean).hasMatch()) {
+        setMessage(trSource("Invalid commit: %1"), {hash});
+        return;
+    }
+    const int generation = ++m_commitGeneration;
+    runGit({"show", "--format=fuller", "--stat", "--patch", "--no-color", clean},
+           [this, generation, clean](int code, const QByteArray &out, const QString &err) {
+               if (generation != m_commitGeneration)
+                   return;
+               if (code != 0) {
+                   setMessage(trSource("Could not read commit %1: %2"), {clean, err});
+                   return;
+               }
+               m_commitDetailHash = clean;
+               m_commitDetailText = QString::fromUtf8(out);
+               emit commitDetailChanged();
+           });
+}
+
+void Backend::closeCommit() {
+    ++m_commitGeneration;
+    if (m_commitDetailHash.isEmpty() && m_commitDetailText.isEmpty())
+        return;
+    m_commitDetailHash.clear();
+    m_commitDetailText.clear();
+    emit commitDetailChanged();
+}
+
+void Backend::undoLastCommit() {
+    if (!validRepo())
+        return;
+    setMessage(trSource("Undoing the last commit…"));
+    runGit({"rev-parse", "--verify", "HEAD~1"}, [this](int parentCode, const QByteArray &, const QString &) {
+        const QStringList args = parentCode == 0 ? QStringList{"reset", "--soft", "HEAD~1"}
+                                                 : QStringList{"update-ref", "-d", "HEAD"};
+        runGit(args, [this](int code, const QByteArray &, const QString &err) {
+            if (code != 0) {
+                setMessage(trSource("Could not undo the last commit: %1"), {err});
+                emit operationFinished("undo", false);
+                return;
+            }
+            closeCommit();
+            setMessage(trSource("Last commit undone; its changes are back in the working tree."));
+            emit operationFinished("undo", true);
+            refresh();
+        });
+    });
+}
+
+void Backend::amendCommit(const QString &message) {
+    if (!validRepo())
+        return;
+    const QString text = message.trimmed();
+    if (text.isEmpty()) {
+        setMessage(trSource("Write a commit message."));
+        emit operationFinished("amend", false);
+        return;
+    }
+    setMessage(trSource("Amending the last commit…"));
+    auto runAmend = [this, text]() {
+        runGit({"commit", "--amend", "-m", text}, [this, text](int code, const QByteArray &, const QString &err) {
+            if (code != 0) {
+                setMessage(trSource("Amend failed: %1"), {err});
+                emit operationFinished("amend", false);
+                return;
+            }
+            closeCommit();
+            setMessage(trSource("Amended the last commit: %1"), {text});
+            emit operationFinished("amend", true);
+            refresh();
+        });
+    };
+    if (m_hasStaged) {
+        runAmend();
+        return;
+    }
+    runGit({"add", "-A"}, [this, runAmend](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("git add failed: %1"), {err});
+            emit operationFinished("amend", false);
+            return;
+        }
+        runAmend();
+    });
+}
+
+QString Backend::renderMarkup(const QString &text, const QString &kind) const {
+    QTextDocument document;
+    const QString clean = kind.trimmed().toLower();
+    if (clean == "markdown" || clean == "md")
+        document.setMarkdown(text);
+    else if (clean == "html" || clean == "htm")
+        document.setHtml(text);
+    else
+        return text.toHtmlEscaped().replace('\n', QLatin1String("<br>"));
+    return document.toHtml();
+}
+
+bool Backend::openExternalFile(const QString &fullPath, const QString &kind) {
+    QFile file(fullPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setMessage(trSource("Could not read %1"), {fullPath});
+        return false;
+    }
+    file.close();
+    stopPdfProcess();
+    ++m_previewGeneration;
+    resetPdfState();
+    const bool changedFile = fullPath != m_currentFile || m_externalPath.isEmpty()
+                             || kind != m_currentFileKind;
+    m_externalPath = QDir::cleanPath(fullPath);
+    m_currentFile = QDir::cleanPath(fullPath);
+    m_currentFileKind = kind;
+    m_currentFileUrl = QUrl::fromLocalFile(m_externalPath).toString();
+    ++m_fileRevision;
+    m_fileContent.clear();
+    const QFileInfo info(m_externalPath);
+    m_diskStamp = QString::number(info.size()) + ":" + QString::number(info.lastModified().toMSecsSinceEpoch());
+    setDiskState(false, false);
+    watchCurrentFile();
+    if (changedFile)
+        emit currentFileChanged();
+    emit fileContentChanged();
+    emit previewChanged();
+    setMessage({});
+    if (kind == "pdf")
+        startPdfPreview();
+    return true;
+}
+
+bool Backend::openPath(const QString &path) {
+    QString raw = path.trimmed();
+    if (raw.isEmpty()) {
+        setMessage(trSource("No file to preview."));
+        return false;
+    }
+    if (raw.startsWith(QLatin1String("file://")))
+        raw = QUrl(raw).toLocalFile();
+    raw = expandHome(raw);
+    if (!QDir::isAbsolutePath(raw)) {
+        const QString repoRelative = QDir::cleanPath(raw);
+        QString clean;
+        if (validRelativePath(repoRelative, &clean) && QFileInfo(m_repoPath + "/" + clean).isFile()) {
+            openFile(clean);
+            return true;
+        }
+        raw = QDir::current().absoluteFilePath(raw);
+    }
+    const QString full = QDir::cleanPath(raw);
+    const QFileInfo info(full);
+    if (!info.exists() || !info.isFile()) {
+        setMessage(trSource("Could not read %1"), {path});
+        return false;
+    }
+    const QString relative = QDir(m_repoPath).relativeFilePath(full);
+    if (!QDir::isAbsolutePath(relative) && relative != ".." && !relative.startsWith("../")
+        && relative != "." && (m_repoPath + "/" + relative == full)) {
+        openFile(relative);
+        return true;
+    }
+    const QString kind = previewKindForFile(full);
+    if (kind == "text") {
+        setMessage(trSource("Only images and PDFs can be opened from outside the repository."));
+        return false;
+    }
+    return openExternalFile(full, kind);
+}
+
 void Backend::openFile(const QString &path) {
     QString clean;
     if (!validRelativePath(path, &clean)) {
@@ -531,12 +1277,17 @@ void Backend::openFile(const QString &path) {
     stopPdfProcess();
     ++m_previewGeneration;
     resetPdfState();
-    const bool changedFile = clean != m_currentFile || kind != m_currentFileKind;
+    const bool changedFile = clean != m_currentFile || kind != m_currentFileKind || !m_externalPath.isEmpty();
+    m_externalPath.clear();
     m_currentFile = clean;
     m_currentFileKind = kind;
     m_currentFileUrl = QUrl::fromLocalFile(full).toString();
     ++m_fileRevision;
     m_fileContent = kind == "text" ? QString::fromUtf8(data) : QString();
+    const QFileInfo info(full);
+    m_diskStamp = QString::number(info.size()) + ":" + QString::number(info.lastModified().toMSecsSinceEpoch());
+    setDiskState(false, false);
+    watchCurrentFile();
     rememberFile(clean);
     if (changedFile)
         emit currentFileChanged();
@@ -551,12 +1302,17 @@ void Backend::clearCurrentFile() {
     stopPdfProcess();
     ++m_previewGeneration;
     resetPdfState();
+    m_currentWatchTimer.stop();
     const bool hadFile = !m_currentFile.isEmpty() || m_currentFileKind != "none";
     m_currentFile.clear();
+    m_externalPath.clear();
     m_currentFileKind = "none";
     m_currentFileUrl.clear();
     ++m_fileRevision;
     m_fileContent.clear();
+    m_diskStamp.clear();
+    setDiskState(false, false);
+    watchCurrentFile();
     if (hadFile)
         emit currentFileChanged();
     emit fileContentChanged();
@@ -566,19 +1322,23 @@ void Backend::clearCurrentFile() {
 void Backend::reloadCurrent() {
     if (m_currentFile.isEmpty())
         return;
-    const QString full = m_repoPath + "/" + m_currentFile;
+    const QString full = currentFilePath();
     QFile file(full);
     if (!file.open(QIODevice::ReadOnly)) {
-        // The file may be gone after a branch switch, pull or script.
+        // The file may be gone after a branch switch, pull, script or deletion.
         clearCurrentFile();
         return;
     }
+    const QFileInfo info(full);
+    m_diskStamp = QString::number(info.size()) + ":" + QString::number(info.lastModified().toMSecsSinceEpoch());
     if (m_currentFileKind != "text") {
         stopPdfProcess();
         ++m_previewGeneration;
         resetPdfState();
         m_currentFileUrl = QUrl::fromLocalFile(full).toString();
         ++m_fileRevision;
+        setDiskState(false, false);
+        watchCurrentFile();
         emit previewChanged();
         if (m_currentFileKind == "pdf")
             startPdfPreview();
@@ -592,6 +1352,8 @@ void Backend::reloadCurrent() {
         m_fileContent = text;
         emit fileContentChanged();
     }
+    setDiskState(false, false);
+    watchCurrentFile();
 }
 
 bool Backend::saveFile(const QString &text) {
@@ -599,7 +1361,7 @@ bool Backend::saveFile(const QString &text) {
         setMessage(trSource("No file is open."));
         return false;
     }
-    if (m_currentFileKind != "text") {
+    if (m_currentFileKind != "text" || !m_externalPath.isEmpty()) {
         setMessage(trSource("This file cannot be edited."));
         return false;
     }
@@ -616,6 +1378,11 @@ bool Backend::saveFile(const QString &text) {
         return false;
     }
     m_fileContent = text;
+    discardDraft(m_currentFile);
+    const QFileInfo info(full);
+    m_diskStamp = QString::number(info.size()) + ":" + QString::number(info.lastModified().toMSecsSinceEpoch());
+    setDiskState(false, false);
+    watchCurrentFile();
     emit fileContentChanged();
     setMessage(trSource("Saved %1"), {m_currentFile});
     refresh();
@@ -623,13 +1390,22 @@ bool Backend::saveFile(const QString &text) {
 }
 
 void Backend::resetPdfState() {
+    stopPdfAuxProcess();
+    ++m_pdfSearchGeneration;
+    const bool hadSearch = !m_pdfMatches.isEmpty() || m_pdfSearching || m_pdfMatchIndex != -1;
     m_pdfPage = 0;
     m_pdfPageCount = 0;
     m_pdfImageUrl.clear();
     m_pdfLoading = false;
     m_pdfError.clear();
+    m_pdfRotation = 0;
+    m_pdfMatches.clear();
+    m_pdfSearching = false;
+    m_pdfMatchIndex = -1;
     m_pdfTempDir.reset();
     m_pdfRenderCounter = 0;
+    if (hadSearch)
+        emit pdfSearchChanged();
 }
 
 void Backend::stopPdfProcess() {
@@ -644,6 +1420,53 @@ void Backend::stopPdfProcess() {
         delete m_pdfLocker;
         m_pdfLocker = nullptr;
     }
+}
+
+void Backend::stopPdfAuxProcess() {
+    if (m_pdfAuxProcess) {
+        QProcess *process = m_pdfAuxProcess;
+        m_pdfAuxProcess = nullptr;
+        process->disconnect(this);
+        process->kill();
+        process->deleteLater();
+    }
+    if (m_pdfAuxLocker) {
+        delete m_pdfAuxLocker;
+        m_pdfAuxLocker = nullptr;
+    }
+}
+
+void Backend::runPdfAuxProcess(const QString &program, const QStringList &args,
+                               std::function<void(int, const QByteArray &, const QString &)> done) {
+    stopPdfAuxProcess();
+    auto *process = new QProcess(this);
+    m_pdfAuxProcess = process;
+    m_pdfAuxLocker = new QEventLoopLocker;
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, done](int code, QProcess::ExitStatus status) {
+                const QByteArray out = process->readAllStandardOutput();
+                const QString err = QString::fromUtf8(process->readAllStandardError()).trimmed();
+                if (m_pdfAuxProcess == process) {
+                    m_pdfAuxProcess = nullptr;
+                    delete m_pdfAuxLocker;
+                    m_pdfAuxLocker = nullptr;
+                }
+                process->deleteLater();
+                done(status == QProcess::NormalExit ? code : -1, out, err);
+            });
+    connect(process, &QProcess::errorOccurred, this, [this, process, done](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        const QString message = process->errorString();
+        if (m_pdfAuxProcess == process) {
+            m_pdfAuxProcess = nullptr;
+            delete m_pdfAuxLocker;
+            m_pdfAuxLocker = nullptr;
+        }
+        process->deleteLater();
+        done(-1, {}, message);
+    });
+    process->start(program, args);
 }
 
 void Backend::runPdfProcess(const QString &program, const QStringList &args, int generation,
@@ -697,7 +1520,7 @@ void Backend::startPdfPreview() {
     }
     m_pdfLoading = true;
     emit previewChanged();
-    const QString full = m_repoPath + "/" + m_currentFile;
+    const QString full = currentFilePath();
     runPdfProcess("pdfinfo", {full}, generation,
                   [this, generation](int code, const QByteArray &out, const QString &err) {
                       if (generation != m_previewGeneration)
@@ -751,7 +1574,7 @@ void Backend::renderPdfPage(int page) {
             return;
         }
     }
-    const QString full = m_repoPath + "/" + m_currentFile;
+    const QString full = currentFilePath();
     const QString base = m_pdfTempDir->filePath(
         QStringLiteral("page-%1-%2").arg(page + 1).arg(++m_pdfRenderCounter));
     const QString pngPath = base + ".png";
@@ -783,6 +1606,131 @@ void Backend::goToPdfPage(int page) {
     if (target == m_pdfPage && (m_pdfLoading || !m_pdfImageUrl.isEmpty()))
         return;
     renderPdfPage(target);
+}
+
+void Backend::rotatePdfPage() {
+    if (m_currentFileKind != "pdf")
+        return;
+    m_pdfRotation = (m_pdfRotation + 90) % 360;
+    emit previewChanged();
+}
+
+void Backend::searchPdf(const QString &query) {
+    if (m_currentFileKind != "pdf" || m_currentFile.isEmpty())
+        return;
+    const QString term = query.trimmed();
+    const int generation = ++m_pdfSearchGeneration;
+    stopPdfAuxProcess();
+    const bool hadSearch = !m_pdfMatches.isEmpty() || m_pdfSearching || m_pdfMatchIndex != -1;
+    m_pdfMatches.clear();
+    m_pdfMatchIndex = -1;
+    m_pdfSearching = false;
+    if (term.isEmpty()) {
+        if (hadSearch)
+            emit pdfSearchChanged();
+        return;
+    }
+    if (QStandardPaths::findExecutable("pdftotext").isEmpty()) {
+        emit pdfSearchChanged();
+        setMessage(trSource("PDF text search needs pdftotext from poppler."));
+        return;
+    }
+    m_pdfSearching = true;
+    emit pdfSearchChanged();
+    runPdfAuxProcess("pdftotext", {"-layout", currentFilePath(), "-"},
+                     [this, generation, term](int code, const QByteArray &out, const QString &err) {
+                         if (generation != m_pdfSearchGeneration)
+                             return;
+                         m_pdfSearching = false;
+                         if (code != 0) {
+                             emit pdfSearchChanged();
+                             setMessage(trSource("Could not read the PDF text: %1"),
+                                        {err.isEmpty() ? tr("unknown error") : err});
+                             return;
+                         }
+                         const QString text = QString::fromUtf8(out);
+                         const QStringList pages = text.split(QChar('\f'));
+                         QVariantList matches;
+                         for (int p = 0; p < pages.size() && matches.size() < 300; ++p) {
+                             const QString &pageText = pages.at(p);
+                             int from = 0;
+                             while (from <= pageText.size() && matches.size() < 300) {
+                                 const int at = pageText.indexOf(term, from, Qt::CaseInsensitive);
+                                 if (at < 0)
+                                     break;
+                                 const int start = pageText.lastIndexOf('\n', at) + 1;
+                                 int end = pageText.indexOf('\n', at);
+                                 if (end < 0)
+                                     end = pageText.size();
+                                 QVariantMap match;
+                                 match["page"] = p;
+                                 match["snippet"] = pageText.mid(start, end - start).trimmed();
+                                 match["column"] = at - start;
+                                 matches << match;
+                                 from = at + qMax(1, term.size());
+                             }
+                         }
+                         if (generation != m_pdfSearchGeneration)
+                             return;
+                         m_pdfMatches = matches;
+                         m_pdfMatchIndex = matches.isEmpty() ? -1 : 0;
+                         emit pdfSearchChanged();
+                         if (matches.isEmpty()) {
+                             setMessage(trSource("No matches for %1."), {term});
+                         } else if (matches.size() == 1) {
+                             setMessage(trSource("1 match for %1"), {term});
+                             selectPdfMatch(0);
+                         } else {
+                             setMessage(trSource("%1 matches for %2"),
+                                        {QString::number(matches.size()), term});
+                             selectPdfMatch(0);
+                         }
+                     });
+}
+
+void Backend::selectPdfMatch(int index) {
+    if (index < 0 || index >= m_pdfMatches.size())
+        return;
+    m_pdfMatchIndex = index;
+    emit pdfSearchChanged();
+    const int page = m_pdfMatches.at(index).toMap().value("page").toInt();
+    if (page != m_pdfPage)
+        renderPdfPage(page);
+}
+
+void Backend::copyPdfPageText() {
+    if (m_currentFileKind != "pdf" || m_currentFile.isEmpty())
+        return;
+    if (QStandardPaths::findExecutable("pdftotext").isEmpty()) {
+        setMessage(trSource("Copying PDF text needs pdftotext from poppler."));
+        return;
+    }
+    if (m_pdfSearching) {
+        ++m_pdfSearchGeneration;
+        stopPdfAuxProcess();
+        m_pdfSearching = false;
+        emit pdfSearchChanged();
+    }
+    const int page = m_pdfPage;
+    runPdfAuxProcess("pdftotext",
+                     {"-layout", "-f", QString::number(page + 1), "-l", QString::number(page + 1),
+                      currentFilePath(), "-"},
+                     [this, page](int code, const QByteArray &out, const QString &err) {
+                         if (code != 0) {
+                             setMessage(trSource("Could not copy the page text: %1"),
+                                        {err.isEmpty() ? tr("unknown error") : err});
+                             return;
+                         }
+                         const QString text = QString::fromUtf8(out);
+                         if (text.trimmed().isEmpty()) {
+                             setMessage(trSource("Page %1 has no selectable text."), {QString::number(page + 1)});
+                             return;
+                         }
+                         if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+                             clipboard->setText(text);
+                             setMessage(trSource("Copied the text of page %1."), {QString::number(page + 1)});
+                         }
+                     });
 }
 
 bool Backend::createFile(const QString &path) {
@@ -923,7 +1871,23 @@ bool Backend::discardFile(const QString &path) {
     }
     runGit({"restore", "--source=HEAD", "--staged", "--worktree", "--", clean}, [this, clean](int code, const QByteArray &, const QString &err) {
         if (code != 0) {
-            setMessage(trSource("Could not discard changes in %1: %2"), {clean, err});
+            // A newly added file is not in HEAD, so restore cannot remove it.
+            runGit({"rm", "-f", "--cached", "--ignore-unmatch", "--", clean},
+                   [this, clean, err](int rmCode, const QByteArray &, const QString &) {
+                       if (rmCode != 0) {
+                           setMessage(trSource("Could not discard changes in %1: %2"), {clean, err});
+                           return;
+                       }
+                       const QString full = m_repoPath + "/" + clean;
+                       if (QFileInfo::exists(full) && !QFile::remove(full)) {
+                           setMessage(trSource("Could not discard changes in %1"), {clean});
+                           return;
+                       }
+                       if (m_currentFile == clean)
+                           clearCurrentFile();
+                       setMessage(trSource("Discarded changes in %1"), {clean});
+                       refresh();
+                   });
             return;
         }
         setMessage(trSource("Discarded changes in %1"), {clean});
@@ -932,6 +1896,93 @@ bool Backend::discardFile(const QString &path) {
         refresh();
     });
     return true;
+}
+
+void Backend::stageFile(const QString &path) {
+    if (!validRepo())
+        return;
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        setMessage(trSource("Invalid path: %1"), {path});
+        return;
+    }
+    if (!m_changedPaths.contains(clean)) {
+        setMessage(trSource("No changes in %1."), {clean});
+        return;
+    }
+    runGit({"add", "-A", "--", clean}, [this, clean](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not stage %1: %2"), {clean, err});
+            return;
+        }
+        setMessage(trSource("Staged %1"), {clean});
+        refresh();
+    });
+}
+
+void Backend::unstageFile(const QString &path) {
+    if (!validRepo())
+        return;
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        setMessage(trSource("Invalid path: %1"), {path});
+        return;
+    }
+    if (!m_changedPaths.contains(clean)) {
+        setMessage(trSource("No changes in %1."), {clean});
+        return;
+    }
+    runGit({"restore", "--staged", "--", clean}, [this, clean](int code, const QByteArray &, const QString &err) {
+        if (code == 0) {
+            setMessage(trSource("Unstaged %1"), {clean});
+            refresh();
+            return;
+        }
+        // The first commit has no HEAD to restore from.
+        runGit({"rm", "--cached", "-r", "--ignore-unmatch", "--", clean},
+               [this, clean, err](int rmCode, const QByteArray &, const QString &) {
+                   if (rmCode != 0) {
+                       setMessage(trSource("Could not unstage %1: %2"), {clean, err});
+                       return;
+                   }
+                   setMessage(trSource("Unstaged %1"), {clean});
+                   refresh();
+               });
+    });
+}
+
+void Backend::stageAll() {
+    if (!validRepo())
+        return;
+    runGit({"add", "-A"}, [this](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not stage changes: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Staged all changes"));
+        refresh();
+    });
+}
+
+void Backend::unstageAll() {
+    if (!validRepo())
+        return;
+    runGit({"reset"}, [this](int code, const QByteArray &, const QString &err) {
+        if (code == 0) {
+            setMessage(trSource("Unstaged all changes"));
+            refresh();
+            return;
+        }
+        runGit({"rm", "--cached", "-r", "--ignore-unmatch", "."},
+               [this, err](int rmCode, const QByteArray &, const QString &) {
+                   if (rmCode != 0) {
+                       setMessage(trSource("Could not unstage changes: %1"), {err});
+                       return;
+                   }
+                   setMessage(trSource("Unstaged all changes"));
+                   refresh();
+               });
+    });
 }
 
 void Backend::commitInternal(const QString &message, bool pushAfter) {
@@ -947,12 +1998,7 @@ void Backend::commitInternal(const QString &message, bool pushAfter) {
         return;
     }
     setMessage(trSource("Committing changes…"));
-    runGit({"add", "-A"}, [this, text, pushAfter](int code, const QByteArray &, const QString &err) {
-        if (code != 0) {
-            setMessage(trSource("git add failed: %1"), {err});
-            emit operationFinished("commit", false);
-            return;
-        }
+    auto runCommit = [this, text, pushAfter]() {
         runGit({"commit", "-m", text}, [this, text, pushAfter](int commitCode, const QByteArray &, const QString &commitErr) {
             if (commitCode != 0) {
                 setMessage(trSource("Commit failed: %1"), {commitErr});
@@ -965,6 +2011,20 @@ void Backend::commitInternal(const QString &message, bool pushAfter) {
             if (pushAfter)
                 push();
         });
+    };
+    // When files were staged explicitly, commit exactly those; otherwise keep
+    // the one-step flow and stage everything first.
+    if (m_hasStaged) {
+        runCommit();
+        return;
+    }
+    runGit({"add", "-A"}, [this, runCommit](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("git add failed: %1"), {err});
+            emit operationFinished("commit", false);
+            return;
+        }
+        runCommit();
     });
 }
 
@@ -1002,7 +2062,9 @@ void Backend::pull() {
         return;
     }
     setMessage(trSource("Pulling changes…"));
-    runGit({"pull", "--ff-only"}, [this](int code, const QByteArray &out, const QString &err) {
+    // A merge keeps local divergence recoverable through the conflict resolver
+    // in the Changes tab instead of stopping at a fast-forward error.
+    runGit({"pull", "--no-rebase", "--no-edit"}, [this](int code, const QByteArray &out, const QString &err) {
         if (code != 0) {
             const QString detail = err.isEmpty() ? QString::fromUtf8(out).trimmed() : err;
             setMessage(trSource("Pull failed: %1"), {detail});
@@ -1044,7 +2106,7 @@ void Backend::checkoutBranch(const QString &name) {
         return;
     }
     setMessage(trSource("Switching to %1…"), {branchName});
-    runGit({"switch", branchName}, [this, branchName](int code, const QByteArray &out, const QString &err) {
+    runGit({"switch", "--merge", branchName}, [this, branchName](int code, const QByteArray &out, const QString &err) {
         if (code != 0) {
             const QString detail = err.isEmpty() ? QString::fromUtf8(out).trimmed() : err;
             setMessage(trSource("Could not switch branch: %1"), {detail});
@@ -1280,6 +2342,9 @@ bool Backend::setRepoPath(const QString &path) {
     const QStringList watched = m_watcher.files() + m_watcher.directories();
     if (!watched.isEmpty())
         m_watcher.removePaths(watched);
+    m_watchedFilePath.clear();
+    m_watchedFileDir.clear();
+    m_currentWatchTimer.stop();
 
     m_repoPath = clean;
     m_repoName = QFileInfo(clean).fileName();
@@ -1292,15 +2357,29 @@ bool Backend::setRepoPath(const QString &path) {
     m_changedPaths.clear();
     m_changeList.clear();
     m_untrackedPaths.clear();
+    m_conflictPaths.clear();
+    m_hasStaged = false;
+    m_mergeInProgress = false;
     m_branches.clear();
     m_commits.clear();
     m_diffText.clear();
     m_diffPath.clear();
+    m_diffLines.clear();
+    m_diffRows.clear();
     m_currentFile.clear();
+    m_externalPath.clear();
     m_currentFileKind = "none";
     m_currentFileUrl.clear();
     ++m_fileRevision;
     m_fileContent.clear();
+    m_diskStamp.clear();
+    m_diskChanged = false;
+    m_diskMissing = false;
+    ++m_searchGeneration;
+    m_searchResults.clear();
+    m_searchRunning = false;
+    m_searchError.clear();
+    closeCommit();
     if (m_settings) {
         m_settings->setValue("repoPath", clean);
         m_settings->sync();
@@ -1320,6 +2399,8 @@ bool Backend::setRepoPath(const QString &path) {
     emit fileContentChanged();
     emit recentFilesChanged();
     emit editorFontChanged();
+    emit diskChangedChanged();
+    emit searchChanged();
     setMessage({});
     refresh();
     return true;
