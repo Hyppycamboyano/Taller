@@ -90,6 +90,7 @@ ApplicationWindow {
     property string agentRepo: ""
     property string agentRunningPrompt: ""
     property string agentModel: ""
+    property string agentCommandModel: ""
 
     // Multi-tab editor state. Buffers keep unsaved text per open path.
     property var openTabs: []
@@ -624,13 +625,16 @@ ApplicationWindow {
             return
         win.dockTab = 4
         const wantedPrompt = prompt ? String(prompt) : ""
+        const wantedModel = win.agentModel.trim()
         if (!agentSession.running || win.agentRepo !== backend.repoPath
+                || win.agentCommandModel !== wantedModel
                 || (wantedPrompt !== "" && win.agentRunningPrompt !== wantedPrompt)) {
             win.agentRepo = backend.repoPath
             win.agentRunningPrompt = wantedPrompt
+            win.agentCommandModel = wantedModel
             const args = []
-            if (win.agentModel.trim() !== "")
-                args.push("--model", win.agentModel.trim())
+            if (wantedModel !== "")
+                args.push("--model", wantedModel)
             if (wantedPrompt !== "")
                 args.push("--prompt", wantedPrompt)
             agentSession.startCommand(backend.repoPath, "opencode", args)
@@ -715,13 +719,14 @@ ApplicationWindow {
             terminalSession.restart()
             Qt.callLater(function () { if (terminalInput) terminalInput.forceActiveFocus() })
         } else if (win.dockTab === 4) {
-            if (win.agentRepo !== backend.repoPath) {
-                win.agentRepo = backend.repoPath
-                win.agentRunningPrompt = ""
-                agentSession.startCommand(backend.repoPath, "opencode", [])
-            } else {
-                agentSession.restart()
-            }
+            const wantedModel = win.agentModel.trim()
+            const args = []
+            if (wantedModel !== "")
+                args.push("--model", wantedModel)
+            win.agentRepo = backend.repoPath
+            win.agentRunningPrompt = ""
+            win.agentCommandModel = wantedModel
+            agentSession.startCommand(backend.repoPath, "opencode", args)
             Qt.callLater(function () { if (agentInput) agentInput.forceActiveFocus() })
         }
     }
@@ -2451,6 +2456,7 @@ ApplicationWindow {
             win.terminalRepo = ""
             win.agentRepo = ""
             win.agentRunningPrompt = ""
+            win.agentCommandModel = ""
             if (win.dockTab === 3)
                 win.openTerminalTab()
             else if (win.dockTab === 4)
@@ -5746,8 +5752,10 @@ ApplicationWindow {
                                         text: win.agentModel
                                         onTextChanged: win.agentModel = text
                                         onAccepted: {
-                                            if (backend.repoValid)
+                                            if (backend.repoValid) {
+                                                win.saveGeometry()
                                                 win.openOpenCodeTab("")
+                                            }
                                         }
                                     }
                                     CompactButton {
@@ -5755,7 +5763,10 @@ ApplicationWindow {
                                         dense: true
                                         text: qsTr("Apply")
                                         enabled: backend.repoValid
-                                        onClicked: win.openOpenCodeTab("")
+                                        onClicked: {
+                                            win.saveGeometry()
+                                            win.openOpenCodeTab("")
+                                        }
                                     }
                                     Item { Layout.fillWidth: true }
                                 }
