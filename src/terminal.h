@@ -52,6 +52,8 @@ public:
     Q_INVOKABLE void sendText(const QString &text);
     Q_INVOKABLE void sendKey(const QString &key, int modifiers = 0);
     Q_INVOKABLE void sendWheel(int direction, int row, int col);
+    Q_INVOKABLE void sendMouseButton(int button, bool pressed, int row, int col, int modifiers = 0);
+    Q_INVOKABLE void sendMouseMove(int row, int col, int modifiers = 0);
     Q_INVOKABLE void resize(int cols, int rows);
     Q_INVOKABLE void restart();
     Q_INVOKABLE void stop();

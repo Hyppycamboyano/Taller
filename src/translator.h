@@ -24,6 +24,7 @@ public:
     ~Translator() override;
 
     QString language() const;
+    Q_INVOKABLE void setLanguage(const QString &language);
     bool isEmpty() const override;
     QString translate(const char *context, const char *sourceText, const char *disambiguation = nullptr,
                       int n = -1) const override;
@@ -40,6 +41,8 @@ private:
 
     QString m_languageFile;
     QString m_catalogDirectory;
+    // Set from the app's own language selector; when empty, follows Omarchy.
+    QString m_overrideLanguage;
     // A translation, and the language whose catalog it came from, so a
     // counted string falling back to English takes English plural rules.
     struct Entry {

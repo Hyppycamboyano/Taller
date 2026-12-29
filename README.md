@@ -9,9 +9,10 @@ en pestañas inferiores.
 
 ![Taller con un repositorio de ejemplo abierto](docs/screenshot.png)
 
-La aplicación sigue en vivo el tema, el idioma y el tamaño de texto de Omarchy.
-Trabaja con archivos locales: al arrancar por primera vez no abre ningún
-repositorio y muestra una pantalla de bienvenida para abrir uno local o conectar
+La aplicación sigue en vivo el tema y el tamaño de texto de Omarchy. El idioma
+de la interfaz se elige en **Ajustes** (**Castellano** por defecto, o
+**Inglés**). Trabaja con archivos locales: al arrancar por primera vez no abre
+ningún repositorio y muestra una pantalla de bienvenida para abrir uno local o conectar
 una cuenta de GitHub. La ruta del repositorio se puede indicar en **Ajustes**,
 en el diálogo de **GitHub** o con la variable `TALLER_REPO`.
 
@@ -84,13 +85,17 @@ los borradores sin guardar.
   **Terminal** (`Ctrl+Shift+T`).
 - **opencode**: chat integrado en la pestaña **opencode** (`Ctrl+O`) con
   selección de modelo, prompt libre y acciones rápidas para explicar, revisar,
-  refactorizar o corregir. El botón de revisión prepara una instantánea del
-  árbol de trabajo y, al volver a **Cambios**, permite aceptar o descartar los
-  cambios hechos por el agente.
+  refactorizar o corregir. Las pestañas de sesión se cambian con clic del ratón,
+  con los botones **‹ / Sesiones / ›** de su barra, con `Alt+↑` / `Alt+↓`, con
+  `Ctrl+Tab` / `Ctrl+Shift+Tab` o con `Ctrl+1`–`Ctrl+9`; **Sesiones** abre la
+  lista de conversaciones recientes. El botón de revisión prepara una
+  instantánea del árbol de trabajo y, al volver a **Cambios**, permite aceptar
+  o descartar los cambios hechos por el agente.
 - **Nuevo proyecto**: `Ctrl+Shift+N` abre un asistente con plantillas vacía,
   web, Python, Node, Qt y Rust que crea la carpeta, inicializa git y la abre.
-- **Ajustes**: cambia la ruta del repositorio, el tamaño de letra, el formato al
-  guardar, edita los atajos de teclado (con botón para restaurar los valores
+- **Ajustes**: cambia la ruta del repositorio, el idioma de la aplicación
+  (**Castellano** o **Inglés**), el tamaño de letra, el formato al guardar,
+  edita los atajos de teclado (con botón para restaurar los valores
   predeterminados) y busca actualizaciones de Taller en GitHub.
 
 ### Atajos
@@ -176,6 +181,5 @@ las pruebas sin pantalla. Para compilar sin pruebas usa
 cmake --install build --prefix ~/.local
 ```
 
-El icono, el idioma y el tema se pueden revisar sin tocar el escritorio con
-`omarchy agent look app -- ./build/taller` (y con `--theme catppuccin-latte`,
-`--language da` o `--language ar`).
+El icono y el tema se pueden revisar sin tocar el escritorio con
+`omarchy agent look app -- ./build/taller` (y con `--theme catppuccin-latte`).

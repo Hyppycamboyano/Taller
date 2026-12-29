@@ -37,9 +37,12 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend;
+    translator.setLanguage(backend.appLanguage());
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+    QObject::connect(&backend, &Backend::settingsChanged, &translator,
+                     [&backend, &translator] { translator.setLanguage(backend.appLanguage()); });
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);

@@ -776,6 +776,37 @@ private slots:
         }
     }
 
+    void backendPersistsAppLanguage() {
+        QTemporaryDir config;
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
+        repoGuard.unset();
+
+        {
+            Backend backend;
+            QCOMPARE(backend.appLanguage(), QString("es"));
+            QSignalSpy changes(&backend, &Backend::settingsChanged);
+            backend.setAppLanguage("en");
+            QCOMPARE(backend.appLanguage(), QString("en"));
+            QCOMPARE(changes.count(), 1);
+            backend.setAppLanguage("fr");
+            QCOMPARE(backend.appLanguage(), QString("es"));
+            QCOMPARE(changes.count(), 2);
+        }
+        {
+            Backend backend;
+            QCOMPARE(backend.appLanguage(), QString("es"));
+            backend.setAppLanguage("en");
+        }
+        {
+            Backend backend;
+            QCOMPARE(backend.appLanguage(), QString("en"));
+            backend.setAppLanguage("es");
+        }
+    }
+
     void backendConnectsToGithubAndListsRepositories() {
         QTemporaryDir config, projects;
         EnvGuard configGuard("XDG_CONFIG_HOME");
@@ -1540,6 +1571,27 @@ private slots:
         QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
     }
 
+    void translatorAppLanguageOverridesTheOmarchyFile() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "da\n"));
+        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        QVERIFY(write(dir.path() + "/es.json", R"({"Save": "Guardar"})"));
+        QVERIFY(write(dir.path() + "/en.json", R"({"Save": "Save"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("da"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Gem"));
+        QSignalSpy changed(&translator, &Translator::changed);
+        translator.setLanguage("es");
+        QCOMPARE(translator.language(), QString("es"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Guardar"));
+        QCOMPARE(changed.count(), 1);
+        translator.setLanguage("en");
+        QCOMPARE(translator.language(), QString("en"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Save"));
+        QCOMPARE(changed.count(), 2);
+    }
+
     void englishCatalogListsEveryString() {
         // en.json is what translators work from: every text the sources
         // translate is in it, as itself or, when counted, as its English
@@ -1664,6 +1716,36 @@ private slots:
         QVERIFY(session.text().contains("ALT-SCREEN"));
         session.sendWheel(1, 2, 3);
         session.sendWheel(-1, 2, 3);
+        session.stop();
+    }
+
+    void terminalEncodesModifiedKeysAndMouseEvents() {
+        QTemporaryDir dir;
+        TerminalSession session;
+        session.startCommand(dir.path(), "/bin/sh",
+                             {"-c", "printf 'READY\\n'; printf '\\033[?1000h\\033[?1006h'; "
+                                    "stty raw -echo; cat -v"},
+                             80, 12);
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("READY"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(session.mouseMode(), 1, 5000);
+
+        // Modified keys use xterm/kitty encodings so opencode can switch tabs.
+        session.sendKey("Down", Qt::AltModifier);
+        session.sendKey("Up", Qt::AltModifier);
+        session.sendKey("Tab", Qt::ControlModifier);
+        session.sendKey("Backtab", Qt::ControlModifier | Qt::ShiftModifier);
+        session.sendKey("1", Qt::ControlModifier);
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("^[[1;3B"), 5000);
+        QVERIFY(session.text().contains("^[[1;3A"));
+        QVERIFY(session.text().contains("^[[9;5u"));
+        QVERIFY(session.text().contains("^[[9;6u"));
+        QVERIFY(session.text().contains("^[[49;5u"));
+
+        // Clicks reach an app that enabled mouse tracking (SGR 1006 reports).
+        session.sendMouseButton(1, true, 2, 3, 0);
+        session.sendMouseButton(1, false, 2, 3, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("^[[<0;4;3M"), 5000);
+        QVERIFY(session.text().contains("^[[<0;4;3m"));
         session.stop();
     }
 
@@ -3346,7 +3428,11 @@ private slots:
         QVERIFY(item(window->contentItem(), "agentReviewFileButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentRefactorButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentFixButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentPreviousSessionButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentSessionsButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentNextSessionButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentModelField") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentInputMouse") != nullptr);
         QVERIFY(window->property("dockPreferred").toReal() >= 340);
 
         // Command palette, go-to-line, git tools, file history and settings dialogs.
@@ -3414,6 +3500,16 @@ private slots:
         QVERIFY(settings->findChild<QObject *>("resetShortcutsButton"));
         QVERIFY(settings->findChild<QObject *>("checkUpdatesButton"));
         QVERIFY(settings->findChild<QObject *>("appVersionLabel"));
+        auto *spanishButton = settings->findChild<QObject *>("languageSpanishButton");
+        auto *englishButton = settings->findChild<QObject *>("languageEnglishButton");
+        QVERIFY(spanishButton && englishButton);
+        QCOMPARE(backend.appLanguage(), QString("es"));
+        QVERIFY(QMetaObject::invokeMethod(englishButton, "clicked"));
+        QTRY_COMPARE(backend.appLanguage(), QString("en"));
+        QTRY_VERIFY(englishButton->property("accentText").toBool());
+        QVERIFY(QMetaObject::invokeMethod(spanishButton, "clicked"));
+        QTRY_COMPARE(backend.appLanguage(), QString("es"));
+        QTRY_VERIFY(spanishButton->property("accentText").toBool());
         auto *settingsContent = settings->property("contentItem").value<QQuickItem *>();
         QVERIFY(settingsContent);
         QVERIFY(item(settingsContent, "shortcutField_save") != nullptr);

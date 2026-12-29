@@ -415,6 +415,7 @@ Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
     m_shortcuts = defaultShortcuts();
     if (m_settings) {
         m_formatOnSave = m_settings->value("formatOnSave", false).toBool();
+        m_appLanguage = m_settings->value("language", "es").toString() == "en" ? "en" : "es";
         m_favoriteRepos = m_settings->value("favoriteRepos").toStringList();
         m_recentProjects = m_settings->value("recentProjects").toStringList();
         for (auto it = m_shortcuts.begin(); it != m_shortcuts.end(); ++it) {
@@ -3073,6 +3074,18 @@ void Backend::setFormatOnSave(bool enabled) {
     m_formatOnSave = enabled;
     if (m_settings) {
         m_settings->setValue("formatOnSave", enabled);
+        m_settings->sync();
+    }
+    emit settingsChanged();
+}
+
+void Backend::setAppLanguage(const QString &language) {
+    const QString clean = language == "en" ? "en" : "es";
+    if (m_appLanguage == clean)
+        return;
+    m_appLanguage = clean;
+    if (m_settings) {
+        m_settings->setValue("language", clean);
         m_settings->sync();
     }
     emit settingsChanged();

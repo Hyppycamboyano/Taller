@@ -539,6 +539,51 @@ ApplicationWindow {
             followOutput = atBottom()
         }
 
+        function cellAt(x, y) {
+            return {
+                row: Math.max(0, Math.floor((termFlick.contentY + y - padY) / lineHeight)),
+                col: Math.max(0, Math.floor((x - padX) / Math.max(1, termMetrics.advanceWidth)))
+            }
+        }
+
+        function forwardWheel(event, x, y) {
+            if (!session) {
+                event.accepted = false
+                return
+            }
+            const dx = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y
+            if (dx === 0) {
+                event.accepted = false
+                return
+            }
+            if (session.mouseMode > 0) {
+                // The running app requested mouse events (opencode does):
+                // forward the wheel so it scrolls its own UI.
+                const cell = cellAt(x, y)
+                if (event.angleDelta.y === 0) {
+                    session.sendWheel(dx > 0 ? 1 : -1, cell.row, cell.col)
+                } else {
+                    wheelAccum += event.angleDelta.y
+                    while (wheelAccum >= 120) {
+                        session.sendWheel(1, cell.row, cell.col)
+                        wheelAccum -= 120
+                    }
+                    while (wheelAccum <= -120) {
+                        session.sendWheel(-1, cell.row, cell.col)
+                        wheelAccum += 120
+                    }
+                }
+            } else {
+                const maxY = Math.max(0, termFlick.contentHeight - termFlick.height)
+                const step = event.angleDelta.y !== 0 ? -event.angleDelta.y * 0.7 : -dx
+                ignoreScroll = true
+                termFlick.contentY = Math.max(0, Math.min(maxY, termFlick.contentY + step))
+                ignoreScroll = false
+                followOutput = atBottom()
+            }
+            event.accepted = true
+        }
+
         function fit() {
             if (!session)
                 return
@@ -648,46 +693,63 @@ ApplicationWindow {
             }
 
             WheelHandler {
+                enabled: !termPane.session || termPane.session.mouseMode <= 0
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
-                    if (!termPane.session) {
-                        event.accepted = false
+                    termPane.forwardWheel(event, event.x, event.y)
+                }
+            }
+
+            // Full-screen TUIs (opencode) enable mouse tracking. Forward their
+            // clicks, drags and wheel so their own tabs and controls work; keep
+            // the text selection below when no app asked for the mouse.
+            MouseArea {
+                id: termMouse
+                objectName: termPane.inputObjectName + "Mouse"
+                anchors.fill: parent
+                z: 2
+                enabled: termPane.session !== null && termPane.session.mouseMode > 0
+                acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+                hoverEnabled: enabled
+                preventStealing: true
+
+                function buttonNumber(button) {
+                    if (button === Qt.MiddleButton)
+                        return 2
+                    if (button === Qt.RightButton)
+                        return 3
+                    return 1
+                }
+
+                onPressed: function (mouse) {
+                    if (!termPane.session || termPane.session.mouseMode <= 0) {
+                        mouse.accepted = false
                         return
                     }
-                    const dx = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y
-                    if (dx === 0) {
-                        event.accepted = false
+                    termPane.focusInput()
+                    const cell = termPane.cellAt(mouse.x, mouse.y)
+                    termPane.session.sendMouseButton(buttonNumber(mouse.button), true,
+                                                     cell.row, cell.col, mouse.modifiers)
+                    mouse.accepted = true
+                }
+                onReleased: function (mouse) {
+                    if (!termPane.session || termPane.session.mouseMode <= 0) {
+                        mouse.accepted = false
                         return
                     }
-                    if (termPane.session.mouseMode > 0) {
-                        // The running app requested mouse events (opencode does):
-                        // forward the wheel so it scrolls its own UI.
-                        const row = Math.floor((termFlick.contentY + event.y - termPane.padY)
-                                               / termPane.lineHeight)
-                        const col = Math.floor((event.x - termPane.padX)
-                                               / Math.max(1, termPane.metrics.advanceWidth))
-                        if (event.angleDelta.y === 0) {
-                            termPane.session.sendWheel(dx > 0 ? 1 : -1, row, col)
-                        } else {
-                            termPane.wheelAccum += event.angleDelta.y
-                            while (termPane.wheelAccum >= 120) {
-                                termPane.session.sendWheel(1, row, col)
-                                termPane.wheelAccum -= 120
-                            }
-                            while (termPane.wheelAccum <= -120) {
-                                termPane.session.sendWheel(-1, row, col)
-                                termPane.wheelAccum += 120
-                            }
-                        }
-                    } else {
-                        const maxY = Math.max(0, termFlick.contentHeight - termFlick.height)
-                        const step = event.angleDelta.y !== 0 ? -event.angleDelta.y * 0.7 : -dx
-                        termPane.ignoreScroll = true
-                        termFlick.contentY = Math.max(0, Math.min(maxY, termFlick.contentY + step))
-                        termPane.ignoreScroll = false
-                        termPane.followOutput = termPane.atBottom()
-                    }
-                    event.accepted = true
+                    const cell = termPane.cellAt(mouse.x, mouse.y)
+                    termPane.session.sendMouseButton(buttonNumber(mouse.button), false,
+                                                     cell.row, cell.col, mouse.modifiers)
+                    mouse.accepted = true
+                }
+                onPositionChanged: function (mouse) {
+                    if (!pressed || !termPane.session || termPane.session.mouseMode <= 0)
+                        return
+                    const cell = termPane.cellAt(mouse.x, mouse.y)
+                    termPane.session.sendMouseMove(cell.row, cell.col, mouse.modifiers)
+                }
+                onWheel: function (wheel) {
+                    termPane.forwardWheel(wheel, wheel.x, wheel.y)
                 }
             }
         }
@@ -822,9 +884,30 @@ ApplicationWindow {
             return "F" + (event.key - Qt.Key_F1 + 1)
         if (event.key === Qt.Key_Space)
             return "Space"
+        if (event.key >= Qt.Key_0 && event.key <= Qt.Key_9)
+            return String.fromCharCode(event.key)
         if (event.key >= Qt.Key_A && event.key <= Qt.Key_Z)
             return String.fromCharCode(event.key)
         return ""
+    }
+
+    function controlOpenCodeSession(action) {
+        if (!backend.repoValid)
+            return
+        if (!agentSession.running) {
+            win.openOpenCodeTab("")
+            return
+        }
+        if (action === "previous")
+            agentSession.sendKey("Up", Qt.AltModifier)
+        else if (action === "next")
+            agentSession.sendKey("Down", Qt.AltModifier)
+        else if (action === "list")
+            agentSession.sendKey("O", Qt.ControlModifier)
+        Qt.callLater(function () {
+            if (agentPane)
+                agentPane.focusInput()
+        })
     }
 
     function handleTerminalKey(event, session) {
@@ -5851,6 +5934,33 @@ ApplicationWindow {
                                             enabled: backend.repoValid
                                             onClicked: win.openOpenCodeAction("fix")
                                         }
+                                        CompactButton {
+                                            objectName: "agentPreviousSessionButton"
+                                            dense: true
+                                            text: "‹"
+                                            enabled: backend.repoValid
+                                            onClicked: win.controlOpenCodeSession("previous")
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Previous opencode session")
+                                        }
+                                        CompactButton {
+                                            objectName: "agentSessionsButton"
+                                            dense: true
+                                            text: qsTr("Sessions")
+                                            enabled: backend.repoValid
+                                            onClicked: win.controlOpenCodeSession("list")
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Open opencode session list")
+                                        }
+                                        CompactButton {
+                                            objectName: "agentNextSessionButton"
+                                            dense: true
+                                            text: "›"
+                                            enabled: backend.repoValid
+                                            onClicked: win.controlOpenCodeSession("next")
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Next opencode session")
+                                        }
                                         Item { Layout.fillWidth: true }
                                         CompactButton {
                                             objectName: "agentAcceptButton"
@@ -6703,6 +6813,41 @@ ApplicationWindow {
                         wrapMode: Text.Wrap
                         text: qsTr("The folder must contain a .git directory.")
                         color: win.mutedText
+                    }
+                    HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
+                    Label {
+                        text: qsTr("Application language")
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        CompactButton {
+                            objectName: "languageSpanishButton"
+                            dense: true
+                            outline: true
+                            text: qsTr("Spanish")
+                            accentText: backend.appLanguage === "es"
+                            onClicked: backend.setAppLanguage("es")
+                        }
+                        CompactButton {
+                            objectName: "languageEnglishButton"
+                            dense: true
+                            outline: true
+                            text: qsTr("English")
+                            accentText: backend.appLanguage === "en"
+                            onClicked: backend.setAppLanguage("en")
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: qsTr("Changes the language of the interface immediately.")
+                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                        color: win.subtleText
                     }
                     HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
                     Label {

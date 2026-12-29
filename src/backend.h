@@ -78,6 +78,7 @@ class Backend : public QObject {
     Q_PROPERTY(int editorFontDelta READ editorFontDelta WRITE setEditorFontDelta NOTIFY editorFontChanged)
     Q_PROPERTY(QVariantMap savedUi READ savedUi CONSTANT)
     Q_PROPERTY(bool formatOnSave READ formatOnSave NOTIFY settingsChanged)
+    Q_PROPERTY(QString appLanguage READ appLanguage NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY shortcutsChanged)
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
     Q_PROPERTY(QVariantList diagnostics READ diagnostics NOTIFY diagnosticsChanged)
@@ -170,6 +171,7 @@ public:
     int editorFontDelta() const { return m_editorFontDelta; }
     QVariantMap savedUi() const;
     bool formatOnSave() const { return m_formatOnSave; }
+    QString appLanguage() const { return m_appLanguage; }
     QVariantMap shortcuts() const { return m_shortcuts; }
     QVariantList tasks() const { return m_tasks; }
     QVariantList diagnostics() const { return m_diagnostics; }
@@ -257,6 +259,7 @@ public:
     Q_INVOKABLE void setShortcut(const QString &action, const QString &sequence);
     Q_INVOKABLE void resetShortcuts();
     Q_INVOKABLE void setFormatOnSave(bool enabled);
+    Q_INVOKABLE void setAppLanguage(const QString &language);
     Q_INVOKABLE QString formatText(const QString &path, const QString &text) const;
     Q_INVOKABLE void runTask(const QString &id);
     Q_INVOKABLE bool createProject(const QString &parentDir, const QString &name, const QString &templateId);
@@ -483,6 +486,7 @@ private:
     QString m_cloneOutput;
 
     bool m_formatOnSave = false;
+    QString m_appLanguage = QStringLiteral("es");
     QVariantMap m_shortcuts;
     QVariantList m_tasks;
     QVariantList m_diagnostics;

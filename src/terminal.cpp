@@ -19,6 +19,21 @@
 #include <unistd.h>
 #include <vterm.h>
 
+namespace {
+
+VTermModifier vtermModifier(int modifiers) {
+    int result = VTERM_MOD_NONE;
+    if (modifiers & Qt::ShiftModifier)
+        result |= VTERM_MOD_SHIFT;
+    if (modifiers & Qt::AltModifier)
+        result |= VTERM_MOD_ALT;
+    if (modifiers & Qt::ControlModifier)
+        result |= VTERM_MOD_CTRL;
+    return static_cast<VTermModifier>(result);
+}
+
+} // namespace
+
 struct TerminalCallbacks {
     static int damage(VTermRect, void *user) {
         static_cast<TerminalSession *>(user)->m_dirty = true;
@@ -408,41 +423,96 @@ void TerminalSession::sendWheel(int direction, int row, int col) {
     vterm_mouse_button(m_vt, button, false, VTERM_MOD_NONE);
 }
 
+void TerminalSession::sendMouseButton(int button, bool pressed, int row, int col, int modifiers) {
+    if (!m_running || !m_vt || button < 1 || button > 5)
+        return;
+    const VTermModifier mod = vtermModifier(modifiers);
+    vterm_mouse_move(m_vt, qBound(0, row, m_rows - 1), qBound(0, col, m_cols - 1), mod);
+    vterm_mouse_button(m_vt, button, pressed, mod);
+}
+
+void TerminalSession::sendMouseMove(int row, int col, int modifiers) {
+    if (!m_running || !m_vt)
+        return;
+    vterm_mouse_move(m_vt, qBound(0, row, m_rows - 1), qBound(0, col, m_cols - 1),
+                     vtermModifier(modifiers));
+}
+
 void TerminalSession::sendKey(const QString &key, int modifiers) {
     if (!m_running)
         return;
+    const bool shift = (modifiers & Qt::ShiftModifier) != 0;
+    const bool alt = (modifiers & Qt::AltModifier) != 0;
+    const bool ctrl = (modifiers & Qt::ControlModifier) != 0;
+    const int mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    auto csi = [&](char finalChar) {
+        QByteArray sequence = "\x1b[1;";
+        sequence += QByteArray::number(mod);
+        sequence += finalChar;
+        return sequence;
+    };
+    auto tilde = [&](int code) {
+        QByteArray sequence = "\x1b[";
+        sequence += QByteArray::number(code);
+        if (mod > 1) {
+            sequence += ';';
+            sequence += QByteArray::number(mod);
+        }
+        sequence += '~';
+        return sequence;
+    };
+    // Kitty's CSI-u form gives full-screen TUIs (opencode) a distinct code for
+    // Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+number and other modified keys.
+    auto kitty = [&](int codepoint) {
+        QByteArray sequence = "\x1b[";
+        sequence += QByteArray::number(codepoint);
+        sequence += ';';
+        sequence += QByteArray::number(mod);
+        sequence += 'u';
+        return sequence;
+    };
     QByteArray out;
     if (key == "Enter" || key == "Return")
         out = "\r";
-    else if (key == "Tab")
-        out = "\t";
-    else if (key == "Backspace")
+    else if (key == "Tab") {
+        if (ctrl || alt || shift)
+            out = kitty(9);
+        else
+            out = "\t";
+    } else if (key == "Backtab") {
+        if (ctrl || alt)
+            out = kitty(9);
+        else
+            out = "\x1b[Z";
+    } else if (key == "Backspace")
         out = "\x7f";
     else if (key == "Escape")
         out = "\x1b";
-    else if (key == "Up")
-        out = "\x1b[A";
-    else if (key == "Down")
-        out = "\x1b[B";
-    else if (key == "Right")
-        out = "\x1b[C";
-    else if (key == "Left")
-        out = "\x1b[D";
-    else if (key == "Home")
-        out = "\x1b[H";
-    else if (key == "End")
-        out = "\x1b[F";
-    else if (key == "PageUp")
-        out = "\x1b[5~";
+    else if (key == "Up" || key == "Down" || key == "Right" || key == "Left") {
+        const char finalChar = key == "Up" ? 'A' : key == "Down" ? 'B' : key == "Right" ? 'C' : 'D';
+        if (mod > 1) {
+            out = csi(finalChar);
+        } else {
+            out = "\x1b[";
+            out += finalChar;
+        }
+    } else if (key == "Home" || key == "End") {
+        const char finalChar = key == "Home" ? 'H' : 'F';
+        if (mod > 1) {
+            out = csi(finalChar);
+        } else {
+            out = "\x1b[";
+            out += finalChar;
+        }
+    } else if (key == "PageUp")
+        out = tilde(5);
     else if (key == "PageDown")
-        out = "\x1b[6~";
+        out = tilde(6);
     else if (key == "Insert")
-        out = "\x1b[2~";
+        out = tilde(2);
     else if (key == "Delete")
-        out = "\x1b[3~";
-    else if (key == "Backtab") {
-        out = "\x1b[Z";
-    } else if (key == "Ctrl+C") {
+        out = tilde(3);
+    else if (key == "Ctrl+C") {
         out = "\x03";
     } else if (key == "Ctrl+D") {
         out = "\x04";
@@ -470,20 +540,49 @@ void TerminalSession::sendKey(const QString &key, int modifiers) {
         out = "\x02";
     } else if (key == "Ctrl+F") {
         out = "\x06";
-    } else if (key == "Space")
-        out = " ";
-    else if (key.startsWith("F") && key.size() <= 3 && key.mid(1).toInt() >= 1 && key.mid(1).toInt() <= 12) {
+    } else if (key == "Space") {
+        if (ctrl)
+            out = QByteArray(1, '\0');
+        else if (alt)
+            out = "\x1b ";
+        else
+            out = " ";
+    } else if (key.startsWith("F") && key.size() <= 3 && key.mid(1).toInt() >= 1 && key.mid(1).toInt() <= 12) {
         const int n = key.mid(1).toInt();
         static const char *fn[] = {"\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~",
                                    "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~"};
-        out = fn[n - 1];
-    } else if (key.size() == 1) {
-        if (modifiers & Qt::ControlModifier) {
-            const char c = key.at(0).toUpper().toLatin1();
-            if (c >= '@' && c <= '_')
-                out = QByteArray(1, char(c & 0x1f));
+        if (n <= 4 && mod > 1) {
+            QByteArray sequence = "\x1b[1;";
+            sequence += QByteArray::number(mod);
+            sequence += "PQRS"[n - 1];
+            out = sequence;
+        } else if (n > 4 && mod > 1) {
+            static const int codes[] = {15, 17, 18, 19, 20, 21, 23, 24};
+            out = tilde(codes[n - 5]);
         } else {
-            out = (modifiers & Qt::AltModifier ? QByteArray("\x1b") : QByteArray()) + key.toUtf8();
+            out = fn[n - 1];
+        }
+    } else if (key.size() == 1) {
+        const QChar ch = key.at(0);
+        const char c = ch.toLatin1();
+        const bool digit = c >= '0' && c <= '9';
+        if (ctrl) {
+            if (digit || shift || alt) {
+                int codepoint = c;
+                if (c >= 'A' && c <= 'Z')
+                    codepoint = c - 'A' + 'a';
+                out = kitty(codepoint);
+            } else {
+                const char upper = ch.toUpper().toLatin1();
+                if (upper >= '@' && upper <= '_')
+                    out = QByteArray(1, char(upper & 0x1f));
+                else
+                    out = kitty(int(uchar(c)));
+            }
+        } else if (alt) {
+            out = QByteArray("\x1b") + key.toUtf8();
+        } else {
+            out = key.toUtf8();
         }
     }
     if (!out.isEmpty())

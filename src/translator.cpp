@@ -32,6 +32,22 @@ bool Translator::isEmpty() const {
     return m_strings.isEmpty();
 }
 
+// The app's Settings selector chooses Spanish or English explicitly. An empty
+// value would make the translator follow the Omarchy language file again.
+void Translator::setLanguage(const QString &language) {
+    QString normalized = language.trimmed();
+    static const QRegularExpression valid("^[a-z]{2,3}(-[A-Za-z]{2})?$");
+    if (!valid.match(normalized).hasMatch())
+        normalized = "en";
+    {
+        QWriteLocker locker(&m_lock);
+        if (m_overrideLanguage == normalized)
+            return;
+        m_overrideLanguage = normalized;
+    }
+    reload();
+}
+
 // Unregistered before the catalog and its lock go, since a worker thread can
 // still be translating through QCoreApplication while the app shuts down;
 // one outliving the application (a test's) has nothing to unregister from.
@@ -129,7 +145,13 @@ void Translator::reload() {
         m_watcher.addPath(m_languageFile);
 
     // Catalogs are compiled in, so only a different language needs a reload.
-    const QString language = readLanguage(m_languageFile);
+    QString language;
+    {
+        QReadLocker locker(&m_lock);
+        language = m_overrideLanguage;
+    }
+    if (language.isEmpty())
+        language = readLanguage(m_languageFile);
     if (language == this->language())
         return;
 
