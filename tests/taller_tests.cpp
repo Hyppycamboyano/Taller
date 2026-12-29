@@ -1631,6 +1631,42 @@ private slots:
         QTRY_VERIFY(!session.running());
     }
 
+    void terminalScrollbackAndAlternateScreenWork() {
+        QTemporaryDir dir, config, data;
+        const QString repo = makeRepo(dir.path());
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard dataGuard("XDG_DATA_HOME");
+        configGuard.set(config.path().toUtf8());
+        dataGuard.set(data.path().toUtf8());
+        TerminalSession session;
+        session.startCommand(repo, "/bin/sh",
+                             {"-c", "i=0; while [ $i -lt 80 ]; do echo line-$i; i=$((i+1)); done; sleep 0.2"},
+                             60, 10);
+        QTRY_VERIFY_WITH_TIMEOUT(session.historyRows() > 40, 5000);
+        QVERIFY(session.text().contains("line-0"));
+        QVERIFY(session.text().contains("line-79"));
+        QVERIFY(session.rows() == 10);
+        // Resizing reflows the screen and keeps the scrollback available.
+        session.resize(50, 8);
+        QCOMPARE(session.rows(), 8);
+        QVERIFY(session.historyRows() > 40);
+        session.stop();
+
+        // Full-screen apps on the alternate screen own the viewport and mouse
+        // wheel events are forwarded to them.
+        session.startCommand(repo, "/bin/sh",
+                             {"-c", "printf '\\033[?1049h\\033[?1000hALT-SCREEN'; sleep 0.2"},
+                             60, 10);
+        QTRY_VERIFY_WITH_TIMEOUT(session.alternateScreen(), 5000);
+        QCOMPARE(session.historyRows(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("ALT-SCREEN"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(session.mouseMode(), 1, 5000);
+        QVERIFY(session.text().contains("ALT-SCREEN"));
+        session.sendWheel(1, 2, 3);
+        session.sendWheel(-1, 2, 3);
+        session.stop();
+    }
+
     void backendHandlesShortcutsTasksTemplatesAndFormatting() {
         QTemporaryDir config, repoDir, binDir, projects;
         const QString repo = makeRepo(repoDir.path());
@@ -3263,15 +3299,55 @@ private slots:
         QVERIFY(item(window->contentItem(), "runDiagnosticsButton") != nullptr);
 
         // Terminal and opencode live in bottom dock tabs with their controls.
-        window->setProperty("dockTab", 3);
-        QTRY_VERIFY(item(window->contentItem(), "terminalInput") != nullptr);
-        window->setProperty("dockTab", 4);
-        QVERIFY(item(window->contentItem(), "agentInput") != nullptr);
+        // Clicking the bottom tab itself must open, focus and start the session,
+        // not just switch the visible page.
+        auto *terminalTab = item(window->contentItem(), "dockTabButton3");
+        QVERIFY(terminalTab);
+        window->grabWindow();
+        QTest::qWait(50);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          terminalTab->mapToScene(QPointF(terminalTab->width() / 2,
+                                                         terminalTab->height() / 2)).toPoint());
+        QTRY_COMPARE(window->property("dockTab").toInt(), 3);
+        auto *terminalInput = item(window->contentItem(), "terminalInput");
+        QVERIFY(terminalInput);
+        QTRY_VERIFY(terminalInput->isVisible());
+        QTRY_COMPARE(window->activeFocusItem(), terminalInput);
+        auto *terminalSessionObject = window->findChild<QObject *>("terminalSession");
+        auto *terminalPane = item(window->contentItem(), "terminalPane");
+        auto *terminalFlick = item(window->contentItem(), "terminalInputFlick");
+        QVERIFY(terminalSessionObject && terminalPane && terminalFlick);
+        QVERIFY(QMetaObject::invokeMethod(terminalSessionObject, "sendText",
+                                          Q_ARG(QString, "seq 1 120\n")));
+        QTRY_VERIFY_WITH_TIMEOUT(terminalInput->property("text").toString().contains("120"), 8000);
+        QTRY_VERIFY(terminalSessionObject->property("historyRows").toInt() > 20);
+        QTRY_VERIFY(terminalFlick->property("contentHeight").toReal()
+                    > terminalFlick->height() + 20);
+        QVERIFY(terminalPane->property("followOutput").toBool());
+        // Scrolling up leaves the bottom; focusing/typing jumps back to it.
+        QVERIFY(QMetaObject::invokeMethod(terminalPane, "scrollByLines", Q_ARG(QVariant, -10)));
+        QTRY_VERIFY(!terminalPane->property("followOutput").toBool());
+        QVERIFY(QMetaObject::invokeMethod(terminalPane, "focusInput"));
+        QTRY_VERIFY(terminalPane->property("followOutput").toBool());
+        QTRY_VERIFY(terminalFlick->property("contentY").toReal()
+                    + terminalFlick->height() >= terminalFlick->property("contentHeight").toReal() - 2);
+
+        auto *agentTab = item(window->contentItem(), "dockTabButton4");
+        QVERIFY(agentTab);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          agentTab->mapToScene(QPointF(agentTab->width() / 2,
+                                                       agentTab->height() / 2)).toPoint());
+        QTRY_COMPARE(window->property("dockTab").toInt(), 4);
+        auto *agentInput = item(window->contentItem(), "agentInput");
+        QVERIFY(agentInput);
+        QTRY_VERIFY(agentInput->isVisible());
+        QTRY_COMPARE(window->activeFocusItem(), agentInput);
         QVERIFY(item(window->contentItem(), "agentExplainButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentReviewFileButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentRefactorButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentFixButton") != nullptr);
         QVERIFY(item(window->contentItem(), "agentModelField") != nullptr);
+        QVERIFY(window->property("dockPreferred").toReal() >= 340);
 
         // Command palette, go-to-line, git tools, file history and settings dialogs.
         QVERIFY(QMetaObject::invokeMethod(window, "openPalette"));

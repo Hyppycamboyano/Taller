@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QByteArray>
 #include <QObject>
 #include <QStringList>
 #include <QVariantList>
+#include <QVector>
 
 struct VTerm;
 struct VTermScreen;
@@ -23,6 +25,9 @@ class TerminalSession : public QObject {
     Q_PROPERTY(bool cursorVisible READ cursorVisible NOTIFY changed)
     Q_PROPERTY(QString title READ title NOTIFY titleChanged)
     Q_PROPERTY(QString error READ error NOTIFY runningChanged)
+    Q_PROPERTY(int historyRows READ historyRows NOTIFY changed)
+    Q_PROPERTY(bool alternateScreen READ alternateScreen NOTIFY changed)
+    Q_PROPERTY(int mouseMode READ mouseMode NOTIFY changed)
 
 public:
     explicit TerminalSession(QObject *parent = nullptr);
@@ -37,12 +42,16 @@ public:
     bool cursorVisible() const { return m_cursorVisible; }
     QString title() const { return m_title; }
     QString error() const { return m_error; }
+    int historyRows() const { return m_alternateScreen ? 0 : m_scrollback.size(); }
+    bool alternateScreen() const { return m_alternateScreen; }
+    int mouseMode() const { return m_mouseMode; }
 
     Q_INVOKABLE void startShell(const QString &workingDir, int cols = 100, int rows = 28);
     Q_INVOKABLE void startCommand(const QString &workingDir, const QString &program,
                                   const QStringList &args = {}, int cols = 100, int rows = 28);
     Q_INVOKABLE void sendText(const QString &text);
     Q_INVOKABLE void sendKey(const QString &key, int modifiers = 0);
+    Q_INVOKABLE void sendWheel(int direction, int row, int col);
     Q_INVOKABLE void resize(int cols, int rows);
     Q_INVOKABLE void restart();
     Q_INVOKABLE void stop();
@@ -63,6 +72,9 @@ private:
     void setRunning(bool running, const QString &error = {});
     void setTitle(const QString &title);
     void applySize(int cols, int rows);
+    void writePty(const QByteArray &data);
+    void pushScrollback(int cols, const void *cells);
+    static QString cellsToText(const void *cells, int cols);
 
     VTerm *m_vt = nullptr;
     VTermScreen *m_screen = nullptr;
@@ -78,6 +90,9 @@ private:
     bool m_cursorVisible = true;
     bool m_dirty = false;
     bool m_shell = false;
+    bool m_alternateScreen = false;
+    int m_mouseMode = 0;
+    QVector<QString> m_scrollback;
     QString m_workingDir;
     QString m_program;
     QStringList m_args;

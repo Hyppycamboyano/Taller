@@ -34,8 +34,41 @@ struct TerminalCallbacks {
                 self->m_cursorVisible = visible;
                 emit self->changed();
             }
+        } else if (prop == VTERM_PROP_ALTSCREEN && value) {
+            const bool alt = value->boolean != 0;
+            if (alt != self->m_alternateScreen) {
+                self->m_alternateScreen = alt;
+                self->m_dirty = true;
+                emit self->changed();
+            }
+        } else if (prop == VTERM_PROP_MOUSE && value) {
+            const int mode = int(value->number);
+            if (mode != self->m_mouseMode) {
+                self->m_mouseMode = mode;
+                emit self->changed();
+            }
         }
         return 1;
+    }
+    static int sbPushline(int cols, const VTermScreenCell *cells, void *user) {
+        auto *self = static_cast<TerminalSession *>(user);
+        self->pushScrollback(cols, cells);
+        return 1;
+    }
+    static int sbPopline(int, VTermScreenCell *, void *) {
+        return 0;
+    }
+    static int sbClear(void *user) {
+        auto *self = static_cast<TerminalSession *>(user);
+        if (!self->m_scrollback.isEmpty()) {
+            self->m_scrollback.clear();
+            self->m_dirty = true;
+        }
+        return 1;
+    }
+    static void output(const char *data, size_t len, void *user) {
+        auto *self = static_cast<TerminalSession *>(user);
+        self->writePty(QByteArray(data, int(len)));
     }
     static const VTermScreenCallbacks callbacks;
 };
@@ -47,9 +80,9 @@ const VTermScreenCallbacks TerminalCallbacks::callbacks = {
     &TerminalCallbacks::setTermProp,
     nullptr,
     nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
+    &TerminalCallbacks::sbPushline,
+    &TerminalCallbacks::sbPopline,
+    &TerminalCallbacks::sbClear,
 };
 
 TerminalSession::TerminalSession(QObject *parent) : QObject(parent) {
@@ -119,7 +152,7 @@ void TerminalSession::applySize(int cols, int rows) {
         size.ws_row = ushort(rows);
         ioctl(m_fd, TIOCSWINSZ, &size);
     }
-    emit changed();
+    m_dirty = true;
 }
 
 bool TerminalSession::startProcess(const QString &workingDir, const QString &program,
@@ -135,6 +168,9 @@ bool TerminalSession::startProcess(const QString &workingDir, const QString &pro
     m_cursorRow = 0;
     m_cursorCol = 0;
     m_cursorVisible = true;
+    m_alternateScreen = false;
+    m_mouseMode = 0;
+    m_scrollback.clear();
 
     if (m_vt) {
         vterm_free(m_vt);
@@ -151,6 +187,7 @@ bool TerminalSession::startProcess(const QString &workingDir, const QString &pro
         return false;
     }
     vterm_set_utf8(m_vt, 1);
+    vterm_output_set_callback(m_vt, &TerminalCallbacks::output, this);
     m_screen = vterm_obtain_screen(m_vt);
     vterm_screen_set_callbacks(m_screen, &TerminalCallbacks::callbacks, this);
     vterm_screen_enable_altscreen(m_screen, 1);
@@ -258,23 +295,55 @@ void TerminalSession::readOutput() {
     }
 }
 
+QString TerminalSession::cellsToText(const void *rawCells, int cols) {
+    const auto *cells = static_cast<const VTermScreenCell *>(rawCells);
+    QString line;
+    line.reserve(cols);
+    for (int col = 0; col < cols; ++col) {
+        const VTermScreenCell &cell = cells[col];
+        if (cell.chars[0] == 0) {
+            line += ' ';
+            continue;
+        }
+        for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i] != 0; ++i)
+            line += QString::fromUcs4(reinterpret_cast<const char32_t *>(&cell.chars[i]), 1);
+        if (cell.width > 1)
+            col += cell.width - 1;
+    }
+    while (line.endsWith(' '))
+        line.chop(1);
+    return line;
+}
+
+void TerminalSession::pushScrollback(int cols, const void *cells) {
+    if (!cells || cols <= 0)
+        return;
+    m_scrollback.append(cellsToText(cells, cols));
+    // Keep a generous but bounded history so long sessions stay responsive.
+    const int limit = 5000;
+    if (m_scrollback.size() > limit)
+        m_scrollback.remove(0, m_scrollback.size() - limit);
+    m_dirty = true;
+}
+
 void TerminalSession::refresh() {
     if (!m_vt || !m_screen)
         return;
     m_dirty = false;
+    const bool showHistory = !m_alternateScreen;
     QStringList lines;
-    lines.reserve(m_rows);
+    lines.reserve((showHistory ? m_scrollback.size() : 0) + m_rows);
+    if (showHistory) {
+        for (const QString &line : m_scrollback)
+            lines << line;
+    }
     for (int row = 0; row < m_rows; ++row) {
         QString line;
         line.reserve(m_cols);
         for (int col = 0; col < m_cols; ++col) {
             VTermScreenCell cell {};
             const VTermPos pos{row, col};
-            if (!vterm_screen_get_cell(m_screen, pos, &cell)) {
-                line += ' ';
-                continue;
-            }
-            if (cell.chars[0] == 0) {
+            if (!vterm_screen_get_cell(m_screen, pos, &cell) || cell.chars[0] == 0) {
                 line += ' ';
                 continue;
             }
@@ -283,12 +352,12 @@ void TerminalSession::refresh() {
             if (cell.width > 1)
                 col += cell.width - 1;
         }
+        // Keep every screen row (including blank ones) so the cursor stays on
+        // the right line and the full TUI fits inside the terminal viewport.
         while (line.endsWith(' '))
             line.chop(1);
         lines << line;
     }
-    while (!lines.isEmpty() && lines.last().isEmpty())
-        lines.removeLast();
     const QString next = lines.join('\n');
     VTermPos cursor{0, 0};
     VTermState *state = vterm_obtain_state(m_vt);
@@ -303,10 +372,9 @@ void TerminalSession::refresh() {
         emit changed();
 }
 
-void TerminalSession::sendText(const QString &text) {
-    if (m_fd < 0 || text.isEmpty())
+void TerminalSession::writePty(const QByteArray &data) {
+    if (m_fd < 0 || data.isEmpty())
         return;
-    const QByteArray data = text.toUtf8();
     const char *ptr = data.constData();
     qsizetype left = data.size();
     while (left > 0) {
@@ -321,6 +389,23 @@ void TerminalSession::sendText(const QString &text) {
             break;
         }
     }
+}
+
+void TerminalSession::sendText(const QString &text) {
+    if (m_fd < 0 || text.isEmpty())
+        return;
+    writePty(text.toUtf8());
+}
+
+void TerminalSession::sendWheel(int direction, int row, int col) {
+    if (!m_running || !m_vt || direction == 0)
+        return;
+    // Wheel buttons are 4 (up) and 5 (down) in xterm mouse reporting. Apps
+    // that asked for mouse tracking (like opencode) scroll themselves.
+    const int button = direction > 0 ? 4 : 5;
+    vterm_mouse_move(m_vt, qBound(0, row, m_rows - 1), qBound(0, col, m_cols - 1), VTERM_MOD_NONE);
+    vterm_mouse_button(m_vt, button, true, VTERM_MOD_NONE);
+    vterm_mouse_button(m_vt, button, false, VTERM_MOD_NONE);
 }
 
 void TerminalSession::sendKey(const QString &key, int modifiers) {
@@ -411,6 +496,8 @@ void TerminalSession::resize(int cols, int rows) {
     applySize(cols, rows);
     if (m_running)
         readOutput();
+    if (m_dirty)
+        refresh();
 }
 
 void TerminalSession::restart() {

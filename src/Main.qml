@@ -497,7 +497,18 @@ ApplicationWindow {
         property var session: null
         property string inputObjectName: ""
         property alias metrics: termMetrics
+        property alias inputItem: termInput
+        property alias flickable: termFlick
+        property bool followOutput: true
+        property bool ignoreScroll: false
+        property real wheelAccum: 0
         default property alias content: termBox.data
+        readonly property int padX: 10
+        readonly property int padY: 8
+        readonly property real lineHeight: Math.max(1, termInput.lineCount > 0 && termInput.contentHeight > 0
+                                                   ? termInput.contentHeight / termInput.lineCount
+                                                   : termMetrics.height)
+        readonly property int totalLines: session ? session.historyRows + session.rows : 1
         color: win.sunkenBackground
         clip: true
         focus: false
@@ -508,64 +519,123 @@ ApplicationWindow {
             text: "M"
         }
 
+        function atBottom() {
+            return termFlick.contentY + termFlick.height >= termFlick.contentHeight - 2
+        }
+
+        function scrollToBottom() {
+            if (!termFlick)
+                return
+            ignoreScroll = true
+            termFlick.contentY = Math.max(0, termFlick.contentHeight - termFlick.height)
+            ignoreScroll = false
+        }
+
+        function scrollByLines(lines) {
+            const maxY = Math.max(0, termFlick.contentHeight - termFlick.height)
+            ignoreScroll = true
+            termFlick.contentY = Math.max(0, Math.min(maxY, termFlick.contentY + lines * lineHeight))
+            ignoreScroll = false
+            followOutput = atBottom()
+        }
+
+        function fit() {
+            if (!session)
+                return
+            const width = termFlick.width - 2 * padX
+            const height = termFlick.height - 2 * padY
+            if (width > 0 && height > 0) {
+                session.resize(Math.max(20, Math.floor(width / Math.max(1, termMetrics.advanceWidth))),
+                               Math.max(5, Math.floor(height / Math.max(1, termMetrics.height))))
+            }
+        }
+
+        function focusInput() {
+            followOutput = true
+            scrollToBottom()
+            termInput.forceActiveFocus()
+        }
+
         Item {
             id: termBox
             anchors.fill: parent
 
-            TextArea {
-                id: termInput
-                objectName: termPane.inputObjectName
+            Flickable {
+                id: termFlick
+                objectName: termPane.inputObjectName + "Flick"
                 anchors.fill: parent
-                readOnly: true
-                selectByMouse: true
-                activeFocusOnTab: true
-                wrapMode: TextEdit.NoWrap
-                textFormat: TextEdit.PlainText
-                font.family: "monospace"
-                font.pixelSize: Math.max(8, theme.textSize)
-                color: theme.foreground
-                selectionColor: theme.accent
-                selectedTextColor: theme.accentForeground
-                leftPadding: 10
-                rightPadding: 10
-                topPadding: 8
-                bottomPadding: 8
-                text: termPane.session ? termPane.session.text : ""
-                background: Rectangle { color: "transparent" }
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
+                contentWidth: width
+                contentHeight: Math.max(termInput.height + 2 * termPane.padY, height)
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                onActiveFocusChanged: if (activeFocus && termPane.session)
-                    termPane.session.cursorVisible = termPane.session.cursorVisible
-                onWidthChanged: if (termPane.session) {
-                    const tm = termPane.metrics
-                    const availW = termInput.width - termInput.leftPadding - termInput.rightPadding
-                    const availH = termInput.height - termInput.topPadding - termInput.bottomPadding
-                    if (availW > 0 && availH > 0)
-                        termPane.session.resize(Math.max(20, Math.floor(availW / Math.max(1, tm.advanceWidth))),
-                                                Math.max(5, Math.floor(availH / Math.max(1, tm.height))))
+                onHeightChanged: {
+                    termPane.fit()
+                    if (termPane.followOutput)
+                        Qt.callLater(termPane.scrollToBottom)
                 }
-                onHeightChanged: if (termPane.session) {
-                    const tm = termPane.metrics
-                    const availW = termInput.width - termInput.leftPadding - termInput.rightPadding
-                    const availH = termInput.height - termInput.topPadding - termInput.bottomPadding
-                    if (availW > 0 && availH > 0)
-                        termPane.session.resize(Math.max(20, Math.floor(availW / Math.max(1, tm.advanceWidth))),
-                                                Math.max(5, Math.floor(availH / Math.max(1, tm.height))))
+                onContentHeightChanged: {
+                    if (termPane.followOutput)
+                        termPane.scrollToBottom()
                 }
-                Keys.onPressed: function (event) {
-                    if (termPane.session && win.handleTerminalKey(event, termPane.session))
-                        event.accepted = true
+                onContentYChanged: {
+                    if (!termPane.ignoreScroll)
+                        termPane.followOutput = atBottom()
                 }
-            }
+                onMovementEnded: termPane.followOutput = atBottom()
 
-            Rectangle {
-                visible: termPane.session && termPane.session.cursorVisible && termInput.activeFocus
-                x: termInput.leftPadding + (termPane.session ? termPane.session.cursorCol : 0) * termPane.metrics.advanceWidth
-                y: termInput.topPadding + (termPane.session ? termPane.session.cursorRow : 0) * termPane.metrics.height
-                width: Math.max(2, termPane.metrics.advanceWidth)
-                height: termPane.metrics.height
-                color: theme.accent
-                opacity: 0.65
-                z: 2
+                TextEdit {
+                    id: termInput
+                    objectName: termPane.inputObjectName
+                    x: termPane.padX
+                    y: termPane.padY
+                    width: Math.max(1, termFlick.width - 2 * termPane.padX)
+                    height: Math.max(1, termPane.totalLines * termPane.lineHeight)
+                    readOnly: true
+                    selectByMouse: true
+                    activeFocusOnTab: true
+                    wrapMode: TextEdit.NoWrap
+                    textFormat: TextEdit.PlainText
+                    font.family: "monospace"
+                    font.pixelSize: Math.max(8, theme.textSize)
+                    color: theme.foreground
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.accentForeground
+                    text: termPane.session ? termPane.session.text : ""
+
+                    onWidthChanged: termPane.fit()
+                    Keys.onPressed: function (event) {
+                        if ((event.modifiers & Qt.ShiftModifier) !== 0
+                                && (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown)) {
+                            termPane.scrollByLines(event.key === Qt.Key_PageUp ? -8 : 8)
+                            event.accepted = true
+                            return
+                        }
+                        if (termPane.session && termPane.session.running) {
+                            termPane.followOutput = true
+                            termPane.scrollToBottom()
+                        }
+                        if (termPane.session && win.handleTerminalKey(event, termPane.session))
+                            event.accepted = true
+                    }
+                }
+
+                Rectangle {
+                    visible: termPane.session && termPane.session.cursorVisible
+                             && termInput.activeFocus && termPane.session.running
+                    x: termPane.padX
+                       + (termPane.session ? termPane.session.cursorCol : 0) * termPane.metrics.advanceWidth
+                    y: termPane.padY
+                       + (termPane.session ? termPane.session.historyRows + termPane.session.cursorRow : 0)
+                         * termPane.lineHeight
+                    width: Math.max(2, termPane.metrics.advanceWidth)
+                    height: Math.max(1, termPane.metrics.height)
+                    color: theme.accent
+                    opacity: 0.65
+                    z: 3
+                }
             }
 
             Label {
@@ -576,6 +646,64 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
             }
+
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: function (event) {
+                    if (!termPane.session) {
+                        event.accepted = false
+                        return
+                    }
+                    const dx = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y
+                    if (dx === 0) {
+                        event.accepted = false
+                        return
+                    }
+                    if (termPane.session.mouseMode > 0) {
+                        // The running app requested mouse events (opencode does):
+                        // forward the wheel so it scrolls its own UI.
+                        const row = Math.floor((termFlick.contentY + event.y - termPane.padY)
+                                               / termPane.lineHeight)
+                        const col = Math.floor((event.x - termPane.padX)
+                                               / Math.max(1, termPane.metrics.advanceWidth))
+                        if (event.angleDelta.y === 0) {
+                            termPane.session.sendWheel(dx > 0 ? 1 : -1, row, col)
+                        } else {
+                            termPane.wheelAccum += event.angleDelta.y
+                            while (termPane.wheelAccum >= 120) {
+                                termPane.session.sendWheel(1, row, col)
+                                termPane.wheelAccum -= 120
+                            }
+                            while (termPane.wheelAccum <= -120) {
+                                termPane.session.sendWheel(-1, row, col)
+                                termPane.wheelAccum += 120
+                            }
+                        }
+                    } else {
+                        const maxY = Math.max(0, termFlick.contentHeight - termFlick.height)
+                        const step = event.angleDelta.y !== 0 ? -event.angleDelta.y * 0.7 : -dx
+                        termPane.ignoreScroll = true
+                        termFlick.contentY = Math.max(0, Math.min(maxY, termFlick.contentY + step))
+                        termPane.ignoreScroll = false
+                        termPane.followOutput = termPane.atBottom()
+                    }
+                    event.accepted = true
+                }
+            }
+        }
+
+        onSessionChanged: {
+            followOutput = true
+            wheelAccum = 0
+            Qt.callLater(function () {
+                termPane.fit()
+                termPane.scrollToBottom()
+            })
+        }
+        onLineHeightChanged: Qt.callLater(termPane.fit)
+        Component.onCompleted: {
+            fit()
+            scrollToBottom()
         }
     }
 
@@ -593,20 +721,29 @@ ApplicationWindow {
         color: win.softBorder
     }
 
-    function fitTerminalSession(session, area, metrics) {
-        if (!session || !area || !metrics)
+    function ensureTerminalRoom(minHeight) {
+        if (win.dockPreferred >= minHeight)
             return
-        const width = area.width - area.leftPadding - area.rightPadding
-        const height = area.height - area.topPadding - area.bottomPadding
-        if (width > 0 && height > 0) {
-            session.resize(Math.max(20, Math.floor(width / Math.max(1, metrics.advanceWidth))),
-                           Math.max(5, Math.floor(height / Math.max(1, metrics.height))))
+        const limit = Math.max(220, win.height - 300)
+        win.dockPreferred = Math.min(minHeight, limit)
+    }
+
+    function selectDockTab(index) {
+        if (index === 3) {
+            win.openTerminalTab()
+            return
         }
+        if (index === 4) {
+            win.openOpenCodeTab("")
+            return
+        }
+        win.dockTab = index
     }
 
     function openTerminalTab() {
         if (!backend.repoValid)
             return
+        win.ensureTerminalRoom(340)
         win.dockTab = 3
         if (!terminalSession.running || win.terminalRepo !== backend.repoPath) {
             win.terminalRepo = backend.repoPath
@@ -614,8 +751,9 @@ ApplicationWindow {
         }
         Qt.callLater(function () {
             if (terminalPane) {
-                win.fitTerminalSession(terminalSession, terminalInput, terminalPane.metrics)
-                terminalInput.forceActiveFocus()
+                terminalPane.fit()
+                terminalPane.focusInput()
+                terminalPane.scrollToBottom()
             }
         })
     }
@@ -623,6 +761,7 @@ ApplicationWindow {
     function openOpenCodeTab(prompt) {
         if (!backend.repoValid)
             return
+        win.ensureTerminalRoom(390)
         win.dockTab = 4
         const wantedPrompt = prompt ? String(prompt) : ""
         const wantedModel = win.agentModel.trim()
@@ -641,8 +780,9 @@ ApplicationWindow {
         }
         Qt.callLater(function () {
             if (agentPane) {
-                win.fitTerminalSession(agentSession, agentInput, agentPane.metrics)
-                agentInput.forceActiveFocus()
+                agentPane.fit()
+                agentPane.focusInput()
+                agentPane.scrollToBottom()
             }
         })
     }
@@ -717,7 +857,7 @@ ApplicationWindow {
     function restartTerminalTab() {
         if (win.dockTab === 3) {
             terminalSession.restart()
-            Qt.callLater(function () { if (terminalInput) terminalInput.forceActiveFocus() })
+            Qt.callLater(function () { if (terminalPane) terminalPane.focusInput() })
         } else if (win.dockTab === 4) {
             const wantedModel = win.agentModel.trim()
             const args = []
@@ -727,7 +867,7 @@ ApplicationWindow {
             win.agentRunningPrompt = ""
             win.agentCommandModel = wantedModel
             agentSession.startCommand(backend.repoPath, "opencode", args)
-            Qt.callLater(function () { if (agentInput) agentInput.forceActiveFocus() })
+            Qt.callLater(function () { if (agentPane) agentPane.focusInput() })
         }
     }
 
@@ -4476,9 +4616,10 @@ ApplicationWindow {
                                         }
                                         MouseArea {
                                             id: dockTabMouse
+                                            objectName: "dockTabButton" + dockTabItem.index
                                             anchors.fill: parent
                                             hoverEnabled: true
-                                            onClicked: win.dockTab = dockTabItem.index
+                                            onClicked: win.selectDockTab(dockTabItem.index)
                                         }
                                     }
                                 }
@@ -5644,6 +5785,7 @@ ApplicationWindow {
 
                             TerminalPane {
                                 id: terminalPane
+                                objectName: "terminalPane"
                                 anchors.fill: parent
                                 anchors.margins: 8
                                 session: terminalSession
@@ -5773,6 +5915,7 @@ ApplicationWindow {
 
                                 TerminalPane {
                                     id: agentPane
+                                    objectName: "agentPane"
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     Layout.margins: 8
@@ -5967,13 +6110,15 @@ ApplicationWindow {
     // Embedded terminal sessions for the bottom dock tabs.
     TerminalSession {
         id: terminalSession
+        objectName: "terminalSession"
         onRunningChanged: if (!running && win.dockTab === 3 && error === "")
-            terminalInput.forceActiveFocus()
+            if (terminalPane) terminalPane.focusInput()
     }
     TerminalSession {
         id: agentSession
+        objectName: "agentSession"
         onRunningChanged: if (!running && win.dockTab === 4 && error === "")
-            agentInput.forceActiveFocus()
+            if (agentPane) agentPane.focusInput()
     }
 
     // Right-click menu for a file in the tree.
