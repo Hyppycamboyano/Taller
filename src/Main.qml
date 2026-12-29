@@ -9,8 +9,8 @@ ApplicationWindow {
     id: win
     width: 1180
     height: 780
-    minimumWidth: 960
-    minimumHeight: 600
+    minimumWidth: 900
+    minimumHeight: 560
     visible: true
     title: backend.repoValid ? qsTr("%1 — Taller").arg(backend.repoName) : "Taller"
     color: theme.background
@@ -31,6 +31,7 @@ ApplicationWindow {
                                           ? previewImage.displayScale : win.previewZoom
     // Unsaved means the editor text differs from what was last loaded or saved.
     property bool dirty: win.isEditable && editor.text !== backend.fileContent
+    property string lastEditorText: ""
     readonly property bool isMarkup: win.isEditable && backend.markupKind !== ""
     property bool showMarkupPreview: false
     // Optional second editor pane; the single-file view is the default.
@@ -83,12 +84,53 @@ ApplicationWindow {
     property var findPositions: []
     property int findPos: 0
 
-    // Bottom dock: 0 changes, 1 history, 2 output.
+    // Bottom dock tabs: 0 changes, 1 history, 2 output, 3 terminal, 4 opencode, 5 problems.
     property int dockTab: 0
+    property string terminalRepo: ""
+    property string agentRepo: ""
+    property string agentRunningPrompt: ""
+    property string agentModel: ""
 
-    // Dialogs.
+    // Multi-tab editor state. Buffers keep unsaved text per open path.
+    property var openTabs: []
+    property var tabBuffers: ({})
+    property var tabDirtyMap: ({})
+    property string tabSwitchTarget: ""
+
+    // Find and replace.
+    property bool replaceVisible: false
+
+    // Command palette.
+    property var paletteRows: []
+    property int paletteIndex: 0
+
+    // Go to line.
+    property string goToLineError: ""
+
+    // Dialogs and GitHub extras.
     property string settingsError: ""
     property string githubFilter: ""
+    property int githubTab: 0
+    property string githubSort: "updated"
+    property bool githubHideForks: false
+    property bool githubHideArchived: false
+    property bool githubFavoritesOnly: false
+    property bool cloneShallow: false
+    property string cloneBranch: ""
+    property string publishDescription: ""
+    property bool publishPrivate: false
+    property string githubSearchQuery: ""
+    property string projectParent: ""
+    property string projectName: ""
+    property string projectTemplate: "empty"
+    property string projectError: ""
+    property string compareBase: ""
+    property string compareHead: ""
+    property string newTagName: ""
+    property string newRemoteName: ""
+    property string newRemoteUrl: ""
+    property string stashMessage: ""
+    property string fileHistoryTarget: ""
 
     // Toolbar overflow menu.
     property bool fileMoreOpen: false
@@ -137,17 +179,52 @@ ApplicationWindow {
     readonly property int toolbarHeight: Math.max(44, win.controlHeight + 14)
     readonly property int topBarHeight: Math.max(52, win.controlHeight + 22)
     readonly property int dockTabHeight: Math.max(38, win.controlHeight + 10)
+    // Compact chrome for small 14-inch laptop screens.
+    readonly property bool compactLayout: win.width < 1080
 
     readonly property int editorPixelSize: Math.max(8, theme.textSize + 2 + backend.editorFontDelta)
     readonly property var githubRows: {
         const query = win.githubFilter.trim().toLowerCase()
+        const favs = backend.favoriteRepos
         const rows = []
         const repos = backend.githubRepos
         for (const repo of repos) {
-            const haystack = (String(repo.fullName) + " " + String(repo.description) + " "
+            const fullName = String(repo.fullName)
+            const haystack = (fullName + " " + String(repo.description) + " "
                               + String(repo.language)).toLowerCase()
-            if (query === "" || haystack.indexOf(query) >= 0)
-                rows.push(repo)
+            if (query !== "" && haystack.indexOf(query) < 0)
+                continue
+            if (win.githubFavoritesOnly && favs.indexOf(fullName) < 0)
+                continue
+            if (win.githubHideForks && repo.isFork)
+                continue
+            if (win.githubHideArchived && repo.isArchived)
+                continue
+            const copy = Object.assign({}, repo)
+            copy.favorite = favs.indexOf(fullName) >= 0
+            rows.push(copy)
+        }
+        const sort = win.githubSort
+        rows.sort(function (a, b) {
+            if (sort === "name")
+                return String(a.fullName).localeCompare(String(b.fullName))
+            if (sort === "stars")
+                return Number(b.stars || 0) - Number(a.stars || 0)
+            if (sort === "favorites") {
+                const diff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0)
+                if (diff !== 0)
+                    return diff
+            }
+            return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+        })
+        return rows
+    }
+    readonly property var diffHunks: {
+        const rows = []
+        const lines = String(backend.diffText || "").split("\n")
+        for (let i = 0; i < lines.length; ++i) {
+            if (lines[i].indexOf("@@") === 0)
+                rows.push({ index: rows.length, text: lines[i] })
         }
         return rows
     }
@@ -414,6 +491,93 @@ ApplicationWindow {
         background: Item {}
     }
 
+    component TerminalPane: Rectangle {
+        id: termPane
+        property var session: null
+        property string inputObjectName: ""
+        property alias metrics: termMetrics
+        default property alias content: termBox.data
+        color: win.sunkenBackground
+        clip: true
+        focus: false
+
+        TextMetrics {
+            id: termMetrics
+            font: termInput.font
+            text: "M"
+        }
+
+        Item {
+            id: termBox
+            anchors.fill: parent
+
+            TextArea {
+                id: termInput
+                objectName: termPane.inputObjectName
+                anchors.fill: parent
+                readOnly: true
+                selectByMouse: true
+                activeFocusOnTab: true
+                wrapMode: TextEdit.NoWrap
+                textFormat: TextEdit.PlainText
+                font.family: "monospace"
+                font.pixelSize: Math.max(8, theme.textSize)
+                color: theme.foreground
+                selectionColor: theme.accent
+                selectedTextColor: theme.accentForeground
+                leftPadding: 10
+                rightPadding: 10
+                topPadding: 8
+                bottomPadding: 8
+                text: termPane.session ? termPane.session.text : ""
+                background: Rectangle { color: "transparent" }
+
+                onActiveFocusChanged: if (activeFocus && termPane.session)
+                    termPane.session.cursorVisible = termPane.session.cursorVisible
+                onWidthChanged: if (termPane.session) {
+                    const tm = termPane.metrics
+                    const availW = termInput.width - termInput.leftPadding - termInput.rightPadding
+                    const availH = termInput.height - termInput.topPadding - termInput.bottomPadding
+                    if (availW > 0 && availH > 0)
+                        termPane.session.resize(Math.max(20, Math.floor(availW / Math.max(1, tm.advanceWidth))),
+                                                Math.max(5, Math.floor(availH / Math.max(1, tm.height))))
+                }
+                onHeightChanged: if (termPane.session) {
+                    const tm = termPane.metrics
+                    const availW = termInput.width - termInput.leftPadding - termInput.rightPadding
+                    const availH = termInput.height - termInput.topPadding - termInput.bottomPadding
+                    if (availW > 0 && availH > 0)
+                        termPane.session.resize(Math.max(20, Math.floor(availW / Math.max(1, tm.advanceWidth))),
+                                                Math.max(5, Math.floor(availH / Math.max(1, tm.height))))
+                }
+                Keys.onPressed: function (event) {
+                    if (termPane.session && win.handleTerminalKey(event, termPane.session))
+                        event.accepted = true
+                }
+            }
+
+            Rectangle {
+                visible: termPane.session && termPane.session.cursorVisible && termInput.activeFocus
+                x: termInput.leftPadding + (termPane.session ? termPane.session.cursorCol : 0) * termPane.metrics.advanceWidth
+                y: termInput.topPadding + (termPane.session ? termPane.session.cursorRow : 0) * termPane.metrics.height
+                width: Math.max(2, termPane.metrics.advanceWidth)
+                height: termPane.metrics.height
+                color: theme.accent
+                opacity: 0.65
+                z: 2
+            }
+
+            Label {
+                anchors.centerIn: parent
+                visible: termPane.session && termPane.session.error !== ""
+                text: termPane.session ? termPane.session.error : ""
+                color: win.dangerColor
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+            }
+        }
+    }
+
     component VDivider: Rectangle {
         Layout.alignment: Qt.AlignVCenter
         Layout.preferredWidth: 1
@@ -426,6 +590,140 @@ ApplicationWindow {
         Layout.fillWidth: true
         Layout.preferredHeight: 1
         color: win.softBorder
+    }
+
+    function fitTerminalSession(session, area, metrics) {
+        if (!session || !area || !metrics)
+            return
+        const width = area.width - area.leftPadding - area.rightPadding
+        const height = area.height - area.topPadding - area.bottomPadding
+        if (width > 0 && height > 0) {
+            session.resize(Math.max(20, Math.floor(width / Math.max(1, metrics.advanceWidth))),
+                           Math.max(5, Math.floor(height / Math.max(1, metrics.height))))
+        }
+    }
+
+    function openTerminalTab() {
+        if (!backend.repoValid)
+            return
+        win.dockTab = 3
+        if (!terminalSession.running || win.terminalRepo !== backend.repoPath) {
+            win.terminalRepo = backend.repoPath
+            terminalSession.startShell(backend.repoPath)
+        }
+        Qt.callLater(function () {
+            if (terminalPane) {
+                win.fitTerminalSession(terminalSession, terminalInput, terminalPane.metrics)
+                terminalInput.forceActiveFocus()
+            }
+        })
+    }
+
+    function openOpenCodeTab(prompt) {
+        if (!backend.repoValid)
+            return
+        win.dockTab = 4
+        const wantedPrompt = prompt ? String(prompt) : ""
+        if (!agentSession.running || win.agentRepo !== backend.repoPath
+                || (wantedPrompt !== "" && win.agentRunningPrompt !== wantedPrompt)) {
+            win.agentRepo = backend.repoPath
+            win.agentRunningPrompt = wantedPrompt
+            const args = []
+            if (win.agentModel.trim() !== "")
+                args.push("--model", win.agentModel.trim())
+            if (wantedPrompt !== "")
+                args.push("--prompt", wantedPrompt)
+            agentSession.startCommand(backend.repoPath, "opencode", args)
+        }
+        Qt.callLater(function () {
+            if (agentPane) {
+                win.fitTerminalSession(agentSession, agentInput, agentPane.metrics)
+                agentInput.forceActiveFocus()
+            }
+        })
+    }
+
+    function terminalSpecialKey(event) {
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+            return "Enter"
+        if (event.key === Qt.Key_Backspace)
+            return "Backspace"
+        if (event.key === Qt.Key_Tab)
+            return "Tab"
+        if (event.key === Qt.Key_Backtab)
+            return "Backtab"
+        if (event.key === Qt.Key_Escape)
+            return "Escape"
+        if (event.key === Qt.Key_Up)
+            return "Up"
+        if (event.key === Qt.Key_Down)
+            return "Down"
+        if (event.key === Qt.Key_Left)
+            return "Left"
+        if (event.key === Qt.Key_Right)
+            return "Right"
+        if (event.key === Qt.Key_Home)
+            return "Home"
+        if (event.key === Qt.Key_End)
+            return "End"
+        if (event.key === Qt.Key_PageUp)
+            return "PageUp"
+        if (event.key === Qt.Key_PageDown)
+            return "PageDown"
+        if (event.key === Qt.Key_Insert)
+            return "Insert"
+        if (event.key === Qt.Key_Delete)
+            return "Delete"
+        if (event.key >= Qt.Key_F1 && event.key <= Qt.Key_F12)
+            return "F" + (event.key - Qt.Key_F1 + 1)
+        if (event.key === Qt.Key_Space)
+            return "Space"
+        if (event.key >= Qt.Key_A && event.key <= Qt.Key_Z)
+            return String.fromCharCode(event.key)
+        return ""
+    }
+
+    function handleTerminalKey(event, session) {
+        const mods = event.modifiers
+        const hasCtrlOrAlt = (mods & (Qt.ControlModifier | Qt.AltModifier)) !== 0
+        const special = win.terminalSpecialKey(event)
+        if (hasCtrlOrAlt && special !== "") {
+            session.sendKey(special, mods)
+            return true
+        }
+        if (special === "Enter" || special === "Backspace" || special === "Tab"
+                || special === "Backtab" || special === "Escape" || special === "Force"
+                || special === "Up" || special === "Down" || special === "Left" || special === "Right"
+                || special === "Home" || special === "End" || special === "PageUp" || special === "PageDown"
+                || special === "Insert" || special === "Delete" || (special.length > 1 && special[0] === "F")) {
+            session.sendKey(special, mods)
+            return true
+        }
+        if (event.text !== "" && event.text.length > 0) {
+            session.sendText(event.text)
+            return true
+        }
+        if (special !== "") {
+            session.sendKey(special, mods)
+            return true
+        }
+        return false
+    }
+
+    function restartTerminalTab() {
+        if (win.dockTab === 3) {
+            terminalSession.restart()
+            Qt.callLater(function () { if (terminalInput) terminalInput.forceActiveFocus() })
+        } else if (win.dockTab === 4) {
+            if (win.agentRepo !== backend.repoPath) {
+                win.agentRepo = backend.repoPath
+                win.agentRunningPrompt = ""
+                agentSession.startCommand(backend.repoPath, "opencode", [])
+            } else {
+                agentSession.restart()
+            }
+            Qt.callLater(function () { if (agentInput) agentInput.forceActiveFocus() })
+        }
     }
 
     function openDefaultFile() {
@@ -564,8 +862,25 @@ ApplicationWindow {
             win.saveAltCurrent()
             return
         }
-        if (win.dirty && win.isEditable && backend.currentFile !== "")
-            backend.saveFile(editor.text)
+        if (!win.isEditable || backend.currentFile === "")
+            return
+        var path = backend.currentFile
+        var text = editor.text
+        if (backend.formatOnSave) {
+            var formatted = backend.formatText(path, text)
+            if (formatted !== "" && formatted !== text) {
+                win.suppressDraft = true
+                editor.text = formatted
+                win.suppressDraft = false
+                text = formatted
+            }
+        }
+        if (text !== backend.fileContent) {
+            if (backend.saveFile(text)) {
+                win.clearTabState(path)
+                backend.discardDraft(path)
+            }
+        }
     }
 
     function resetAltEditorToDisk() {
@@ -608,7 +923,10 @@ ApplicationWindow {
             sidebarWidth: sidebarPane.width > 0 ? sidebarPane.width : win.sidebarPreferred,
             changesHeight: dockPane.height > 0 ? dockPane.height : win.dockPreferred,
             splitView: win.splitView,
-            diffSideBySide: win.diffSideBySide
+            diffSideBySide: win.diffSideBySide,
+            dockTab: win.dockTab,
+            openTabs: win.openTabs,
+            agentModel: win.agentModel
         })
     }
 
@@ -790,6 +1108,10 @@ ApplicationWindow {
             backend.runScript(arg)
         else if (action === "reload")
             backend.reloadCurrent()
+        else if (action === "open")
+            win.discardAndOpenTab(arg)
+        else if (action === "closeTab")
+            win.closeTab(arg)
         else if (action === "repo") {
             if (backend.setRepoPath(arg)) {
                 settingsDialog.close()
@@ -854,6 +1176,17 @@ ApplicationWindow {
     function openFind() {
         if (!win.activeEditable())
             return
+        win.replaceVisible = false
+        win.findVisible = true
+        findField.forceActiveFocus()
+        findField.selectAll()
+        win.updateFind(true)
+    }
+
+    function openReplace() {
+        if (!win.activeEditable())
+            return
+        win.replaceVisible = true
         win.findVisible = true
         findField.forceActiveFocus()
         findField.selectAll()
@@ -862,9 +1195,56 @@ ApplicationWindow {
 
     function closeFind() {
         win.findVisible = false
+        win.replaceVisible = false
         win.findPositions = []
         win.findPos = 0
         win.activeEditor().forceActiveFocus()
+    }
+
+    function replaceAllInFile() {
+        if (!win.activeEditable() || findField.text === "")
+            return 0
+        var ed = win.activeEditor()
+        var needle = findField.text
+        var replacement = replaceField.text
+        var text = ed.text
+        var hay = matchCaseBox.checked ? text : text.toLowerCase()
+        var what = matchCaseBox.checked ? needle : needle.toLowerCase()
+        var out = ""
+        var from = 0
+        var count = 0
+        for (;;) {
+            var at = hay.indexOf(what, from)
+            if (at < 0)
+                break
+            out += text.substring(from, at) + replacement
+            from = at + what.length
+            count++
+        }
+        out += text.substring(from)
+        if (count > 0) {
+            ed.text = out
+            win.updateFind(true)
+        }
+        return count
+    }
+
+    function replaceCurrentInFile() {
+        if (!win.activeEditable() || win.findPositions.length === 0)
+            return
+        var ed = win.activeEditor()
+        var at = win.findPositions[win.findPos]
+        ed.select(at, at + findField.text.length)
+        ed.removeSelectedText()
+        ed.insert(at, replaceField.text)
+        win.updateFind(true)
+    }
+
+    function replaceAllInRepository() {
+        var count = backend.replaceInRepository(repoSearchField.text, repoReplaceField.text,
+                                                 repoMatchCaseBox.checked)
+        if (count > 0)
+            win.runRepoSearch()
     }
 
     function updateFind(reset) {
@@ -990,8 +1370,17 @@ ApplicationWindow {
     // -------------------------------------------------------------- drafts
 
     function onEditorTextChanged() {
+        // Changing the open file can emit textChanged before the backend sends
+        // the new contents; ignore that duplicate so the old text is not saved
+        // under the new file's path.
+        const textNow = editor.text
+        if (textNow === win.lastEditorText)
+            return
+        win.lastEditorText = textNow
         if (win.suppressDraft)
             return
+        if (backend.currentFile !== "" && !backend.externalFile && win.isEditable)
+            win.setTabBuffer(backend.currentFile, editor.text, editor.text !== backend.fileContent)
         if (win.dirty && backend.currentFile !== "" && !backend.externalFile) {
             win.draftCheckedFor = backend.currentFile
             draftTimer.restart()
@@ -1157,7 +1546,49 @@ ApplicationWindow {
         if (path === "")
             return
         win.conflictTarget = path
+        backend.loadConflictSides(path)
         conflictDialog.open()
+    }
+
+    function changeFor(path) {
+        var list = backend.changeList
+        for (var i = 0; i < list.length; ++i) {
+            if (String(list[i].path) === String(path))
+                return list[i]
+        }
+        return null
+    }
+
+    function diffIsStaged() {
+        var change = win.changeFor(backend.diffPath)
+        return change !== null && change.staged === true && change.unstaged !== true
+    }
+
+    function shortcutRows() {
+        var map = backend.shortcuts
+        return [
+            { key: "save", label: qsTr("Save file") },
+            { key: "quit", label: qsTr("Quit Taller") },
+            { key: "refresh", label: qsTr("Refresh repository") },
+            { key: "newFile", label: qsTr("New file") },
+            { key: "newProject", label: qsTr("New project") },
+            { key: "openAgent", label: qsTr("Open opencode") },
+            { key: "agentFile", label: qsTr("Ask opencode about this file") },
+            { key: "terminal", label: qsTr("Toggle terminal tab") },
+            { key: "find", label: qsTr("Find in file") },
+            { key: "replace", label: qsTr("Replace in file") },
+            { key: "findNext", label: qsTr("Find next") },
+            { key: "quickOpen", label: qsTr("Quick open file") },
+            { key: "repoSearch", label: qsTr("Search in repository") },
+            { key: "goToLine", label: qsTr("Go to line") },
+            { key: "commandPalette", label: qsTr("Command palette") },
+            { key: "settings", label: qsTr("Open repository settings") },
+            { key: "split", label: qsTr("Toggle split view") },
+            { key: "github", label: qsTr("GitHub projects") }
+        ].map(function (row) {
+            row.sequence = String(map[row.key] || "")
+            return row
+        })
     }
 
     function resolveOpenConflict(strategy) {
@@ -1242,6 +1673,16 @@ ApplicationWindow {
 
     function openBranches() {
         newBranchField.text = ""
+        var branchList = backend.branches
+        win.compareBase = backend.branch !== "" ? backend.branch
+                          : (branchList.length > 0 ? String(branchList[0]) : "")
+        win.compareHead = ""
+        for (var i = 0; i < branchList.length; ++i) {
+            if (String(branchList[i]) !== win.compareBase) {
+                win.compareHead = String(branchList[i])
+                break
+            }
+        }
         branchDialog.open()
     }
 
@@ -1275,10 +1716,18 @@ ApplicationWindow {
 
     function openGithubDialog() {
         win.githubFilter = ""
+        win.githubTab = 0
+        win.cloneBranch = ""
+        win.cloneShallow = false
+        win.publishDescription = ""
+        win.publishPrivate = false
+        win.githubSearchQuery = ""
         githubUserField.text = backend.githubUser
         githubTokenField.text = ""
         githubProjectsDirField.text = backend.projectsDir
         githubFilterField.text = ""
+        if (githubSearchField)
+            githubSearchField.text = ""
         backend.refreshGithubLocalState()
         githubDialog.open()
         if (backend.githubUser !== "")
@@ -1303,9 +1752,559 @@ ApplicationWindow {
         if (repo.cloned) {
             githubDialog.close()
             win.runGuarded("repo", String(repo.localPath))
+        } else if (win.cloneBranch.trim() !== "" || win.cloneShallow) {
+            backend.cloneRepositoryWithOptions(String(repo.fullName), win.cloneBranch, win.cloneShallow)
         } else {
             backend.cloneRepository(String(repo.fullName))
         }
+    }
+
+    function runGithubSearch() {
+        win.githubSearchQuery = githubSearchField.text
+        backend.searchGithub(githubSearchField.text)
+    }
+
+    function cycleGithubSort() {
+        if (win.githubSort === "updated")
+            win.githubSort = "name"
+        else if (win.githubSort === "name")
+            win.githubSort = "stars"
+        else if (win.githubSort === "stars")
+            win.githubSort = "favorites"
+        else
+            win.githubSort = "updated"
+    }
+
+    function githubSortLabel() {
+        if (win.githubSort === "name")
+            return qsTr("Name")
+        if (win.githubSort === "stars")
+            return qsTr("Stars")
+        if (win.githubSort === "favorites")
+            return qsTr("Favorites")
+        return qsTr("Updated")
+    }
+
+    function openRecentProject(path) {
+        if (path === "")
+            return
+        githubDialog.close()
+        win.runGuarded("repo", path)
+    }
+
+    // ---------------------------------------------------------- editor tabs
+
+    function copyMap(source) {
+        var out = {}
+        for (var key in source)
+            out[key] = source[key]
+        return out
+    }
+
+    function addOpenTab(path) {
+        if (path === "" || win.openTabs.indexOf(path) >= 0)
+            return
+        var tabs = win.openTabs.slice()
+        tabs.push(path)
+        win.openTabs = tabs
+    }
+
+    function removeOpenTab(path) {
+        var tabs = []
+        for (var i = 0; i < win.openTabs.length; ++i) {
+            if (win.openTabs[i] !== path)
+                tabs.push(win.openTabs[i])
+        }
+        win.openTabs = tabs
+        var buffers = win.copyMap(win.tabBuffers)
+        delete buffers[path]
+        win.tabBuffers = buffers
+        var dirty = win.copyMap(win.tabDirtyMap)
+        delete dirty[path]
+        win.tabDirtyMap = dirty
+    }
+
+    function setTabBuffer(path, text, isDirty) {
+        if (path === "")
+            return
+        var buffers = win.copyMap(win.tabBuffers)
+        var dirty = win.copyMap(win.tabDirtyMap)
+        if (isDirty) {
+            if (buffers[path] === text && dirty[path] === true)
+                return
+            buffers[path] = text
+            dirty[path] = true
+        } else {
+            if (!(path in buffers) && !(path in dirty))
+                return
+            delete buffers[path]
+            delete dirty[path]
+        }
+        win.tabBuffers = buffers
+        win.tabDirtyMap = dirty
+    }
+
+    function clearTabState(path) {
+        if (path === "")
+            return
+        var buffers = win.copyMap(win.tabBuffers)
+        delete buffers[path]
+        win.tabBuffers = buffers
+        var dirty = win.copyMap(win.tabDirtyMap)
+        delete dirty[path]
+        win.tabDirtyMap = dirty
+    }
+
+    function isTabDirty(path) {
+        if (path === backend.currentFile && !backend.externalFile)
+            return win.dirty
+        return win.tabDirtyMap[path] === true
+    }
+
+    function rememberActiveTab() {
+        var path = backend.currentFile
+        if (path === "" || backend.externalFile || !win.isEditable)
+            return
+        var changed = editor.text !== backend.fileContent
+        win.setTabBuffer(path, editor.text, changed)
+        if (changed)
+            backend.saveDraft(path, editor.text)
+    }
+
+    function switchTab(path) {
+        if (path === "" || path === backend.currentFile)
+            return
+        win.rememberActiveTab()
+        win.addOpenTab(path)
+        win.tabSwitchTarget = path
+        backend.openFile(path)
+    }
+
+    function discardAndOpenTab(path) {
+        if (backend.currentFile !== "" && !backend.externalFile) {
+            backend.discardDraft(backend.currentFile)
+            win.clearTabState(backend.currentFile)
+        }
+        win.addOpenTab(path)
+        win.tabSwitchTarget = ""
+        backend.openFile(path)
+    }
+
+    function closeTab(path) {
+        if (path === backend.currentFile && !backend.externalFile) {
+            if (win.dirty) {
+                win.pendingFile = ""
+                win.pendingAction = "closeTab"
+                win.pendingArg = path
+                discardDialog.open()
+                return
+            }
+            win.clearTabState(path)
+            backend.discardDraft(path)
+            var index = win.openTabs.indexOf(path)
+            var remaining = []
+            for (var i = 0; i < win.openTabs.length; ++i) {
+                if (win.openTabs[i] !== path)
+                    remaining.push(win.openTabs[i])
+            }
+            if (remaining.length > 0) {
+                var next = remaining[Math.min(Math.max(0, index), remaining.length - 1)]
+                win.openTabs = remaining
+                win.tabSwitchTarget = next
+                backend.openFile(next)
+            } else {
+                win.openTabs = []
+                win.addOpenTab(path)
+                win.resetEditorToDisk()
+            }
+            return
+        }
+        win.removeOpenTab(path)
+        backend.discardDraft(path)
+    }
+
+    function closeActiveTab() {
+        if (backend.currentFile !== "")
+            win.closeTab(backend.currentFile)
+    }
+
+    function pruneOpenTabs() {
+        var files = backend.files
+        var tabs = []
+        for (var i = 0; i < win.openTabs.length; ++i) {
+            if (files.indexOf(win.openTabs[i]) >= 0)
+                tabs.push(win.openTabs[i])
+        }
+        if (tabs.length !== win.openTabs.length)
+            win.openTabs = tabs
+        if (backend.currentFile !== "" && files.indexOf(backend.currentFile) >= 0)
+            win.addOpenTab(backend.currentFile)
+    }
+
+    // ------------------------------------------------------- go to line/location
+
+    function openGoToLine() {
+        if (!win.activeEditable())
+            return
+        goToLineField.text = ""
+        win.goToLineError = ""
+        goToLineDialog.open()
+        Qt.callLater(function () {
+            goToLineField.forceActiveFocus()
+            goToLineField.selectAll()
+        })
+    }
+
+    function confirmGoToLine() {
+        var ed = win.activeEditor()
+        var line = parseInt(goToLineField.text, 10)
+        if (isNaN(line) || line < 1 || line > Math.max(1, ed.lineCount)) {
+            win.goToLineError = qsTr("Enter a line between 1 and %1").arg(Math.max(1, ed.lineCount))
+            return
+        }
+        var lines = ed.text.split("\n")
+        var pos = 0
+        for (var i = 0; i < line - 1 && i < lines.length; ++i)
+            pos += lines[i].length + 1
+        ed.cursorPosition = pos
+        ed.select(pos, pos)
+        ed.forceActiveFocus()
+        goToLineDialog.close()
+        Qt.callLater(win.ensureEditorCursorVisible)
+    }
+
+    function goToLocation(path, line) {
+        if (path === "")
+            return
+        if (win.splitView && win.activePane === "alt" && win.altBackend !== null) {
+            if (path !== win.altBackend.currentFile)
+                win.selectAltFile(path)
+        } else if (path !== backend.currentFile) {
+            win.switchTab(path)
+        }
+        var targetLine = Math.max(1, Number(line) || 1)
+        Qt.callLater(function () {
+            var ed = win.activeEditor()
+            if (!ed || ed.text === undefined)
+                return
+            var lines = ed.text.split("\n")
+            var n = Math.min(targetLine, Math.max(1, lines.length))
+            var pos = 0
+            for (var i = 0; i < n - 1 && i < lines.length; ++i)
+                pos += lines[i].length + 1
+            ed.cursorPosition = pos
+            ed.select(pos, pos)
+            ed.forceActiveFocus()
+            Qt.callLater(win.ensureEditorCursorVisible)
+        })
+    }
+
+    function formatCurrentFile() {
+        if (!win.isEditable || backend.currentFile === "")
+            return
+        var formatted = backend.formatText(backend.currentFile, editor.text)
+        if (formatted !== editor.text)
+            editor.text = formatted
+    }
+
+    // -------------------------------------------------------- command palette
+
+    function paletteActions() {
+        var list = [
+            { label: qsTr("Save file"), hint: backend.shortcut("save"), action: "save" },
+            { label: qsTr("Format file"), hint: "", action: "format" },
+            { label: qsTr("Refresh repository"), hint: backend.shortcut("refresh"), action: "refresh" },
+            { label: qsTr("New file…"), hint: backend.shortcut("newFile"), action: "newFile" },
+            { label: qsTr("New project…"), hint: backend.shortcut("newProject"), action: "newProject" },
+            { label: qsTr("Open repository settings"), hint: backend.shortcut("settings"), action: "settings" },
+            { label: qsTr("GitHub projects"), hint: backend.shortcut("github"), action: "github" },
+            { label: qsTr("Publish to GitHub"), hint: "", action: "publish" },
+            { label: qsTr("Check GitHub activity"), hint: "", action: "activity" },
+            { label: qsTr("Search GitHub repositories"), hint: "", action: "searchGithub" },
+            { label: qsTr("Detect GitHub token"), hint: "", action: "detectAuth" },
+            { label: qsTr("Check for updates"), hint: "", action: "update" },
+            { label: qsTr("Toggle terminal tab"), hint: backend.shortcut("terminal"), action: "terminal" },
+            { label: qsTr("Open opencode"), hint: backend.shortcut("openAgent"), action: "opencode" },
+            { label: qsTr("Ask opencode about this file"), hint: backend.shortcut("agentFile"), action: "agentFile" },
+            { label: qsTr("Explain this file with opencode"), hint: "", action: "agentExplain" },
+            { label: qsTr("Review this file with opencode"), hint: "", action: "agentReview" },
+            { label: qsTr("Refactor this file with opencode"), hint: "", action: "agentRefactor" },
+            { label: qsTr("Fix this file with opencode"), hint: "", action: "agentFix" },
+            { label: qsTr("Start reviewing opencode changes"), hint: "", action: "beginReview" },
+            { label: qsTr("Accept opencode changes"), hint: "", action: "acceptAgent" },
+            { label: qsTr("Discard opencode changes"), hint: "", action: "discardAgent" },
+            { label: qsTr("Find in file"), hint: backend.shortcut("find"), action: "find" },
+            { label: qsTr("Replace in file"), hint: backend.shortcut("replace"), action: "replace" },
+            { label: qsTr("Find next"), hint: backend.shortcut("findNext"), action: "findNext" },
+            { label: qsTr("Quick open file"), hint: backend.shortcut("quickOpen"), action: "quickOpen" },
+            { label: qsTr("Search in repository"), hint: backend.shortcut("repoSearch"), action: "repoSearch" },
+            { label: qsTr("Go to line"), hint: backend.shortcut("goToLine"), action: "goToLine" },
+            { label: qsTr("Close current tab"), hint: "", action: "closeTab" },
+            { label: qsTr("Toggle split view"), hint: backend.shortcut("split"), action: "split" },
+            { label: qsTr("Toggle side-by-side diff"), hint: "", action: "diffMode" },
+            { label: qsTr("Show changes tab"), hint: "", action: "changes" },
+            { label: qsTr("Show history tab"), hint: "", action: "history" },
+            { label: qsTr("Show output tab"), hint: "", action: "output" },
+            { label: qsTr("Show problems tab"), hint: "", action: "problems" },
+            { label: qsTr("Stage all changes"), hint: "", action: "stageAll" },
+            { label: qsTr("Unstage all changes"), hint: "", action: "unstageAll" },
+            { label: qsTr("Write a commit message"), hint: "", action: "commit" },
+            { label: qsTr("Push"), hint: "", action: "push" },
+            { label: qsTr("Pull"), hint: "", action: "pull" },
+            { label: qsTr("Fetch"), hint: "", action: "fetch" },
+            { label: qsTr("Git tools: stashes, remotes and tags"), hint: "", action: "gitTools" },
+            { label: qsTr("Branches and comparison"), hint: "", action: "branches" },
+            { label: qsTr("File history"), hint: "", action: "fileHistory" },
+            { label: qsTr("Undo last file delete or rename"), hint: "", action: "undoFile" },
+            { label: qsTr("Reset editor font size"), hint: "", action: "fontReset" },
+            { label: qsTr("Keyboard shortcuts"), hint: "F1", action: "help" },
+            { label: qsTr("Quit Taller"), hint: backend.shortcut("quit"), action: "quit" }
+        ]
+        var tasks = backend.tasks
+        for (var i = 0; i < tasks.length; ++i) {
+            list.push({ label: qsTr("Run task: %1").arg(String(tasks[i].label)), hint: "",
+                        action: "task", arg: String(tasks[i].id) })
+        }
+        return list
+    }
+
+    function updatePalette() {
+        var query = paletteField.text.trim().toLowerCase()
+        var actions = win.paletteActions()
+        var rows = []
+        for (var i = 0; i < actions.length; ++i) {
+            if (query === "" || String(actions[i].label).toLowerCase().indexOf(query) >= 0)
+                rows.push(actions[i])
+        }
+        win.paletteRows = rows
+        if (rows.length === 0)
+            win.paletteIndex = 0
+        else if (win.paletteIndex >= rows.length)
+            win.paletteIndex = rows.length - 1
+        if (paletteList)
+            paletteList.currentIndex = win.paletteIndex
+    }
+
+    function openPalette() {
+        paletteField.text = ""
+        win.paletteIndex = 0
+        win.updatePalette()
+        commandPalette.open()
+        Qt.callLater(function () {
+            paletteField.forceActiveFocus()
+            paletteField.selectAll()
+        })
+    }
+
+    function movePalette(delta) {
+        if (win.paletteRows.length === 0)
+            return
+        win.paletteIndex = Math.min(win.paletteRows.length - 1,
+                                    Math.max(0, win.paletteIndex + delta))
+        if (paletteList)
+            paletteList.positionViewAtIndex(win.paletteIndex, ListView.Contain)
+    }
+
+    function runPaletteSelection() {
+        if (win.paletteIndex < 0 || win.paletteIndex >= win.paletteRows.length)
+            return
+        var row = win.paletteRows[win.paletteIndex]
+        commandPalette.close()
+        win.runPaletteAction(String(row.action), row.arg === undefined ? "" : String(row.arg))
+    }
+
+    function runPaletteAction(action, arg) {
+        if (action === "save")
+            win.saveCurrent()
+        else if (action === "format")
+            win.formatCurrentFile()
+        else if (action === "refresh")
+            backend.refresh()
+        else if (action === "newFile")
+            win.openNewFileDialog()
+        else if (action === "newProject")
+            win.openProjectWizard()
+        else if (action === "settings")
+            win.openSettings()
+        else if (action === "github")
+            win.openGithubDialog()
+        else if (action === "publish") {
+            win.githubTab = 2
+            win.openGithubDialog()
+            win.githubTab = 2
+        } else if (action === "activity") {
+            win.openGithubDialog()
+            win.githubTab = 1
+            backend.fetchGithubActivity()
+        } else if (action === "searchGithub") {
+            win.openGithubDialog()
+            win.githubTab = 3
+        } else if (action === "detectAuth") {
+            backend.detectGithubAuth()
+            win.openGithubDialog()
+        } else if (action === "update") {
+            win.openSettings()
+            backend.checkForUpdates(true)
+        } else if (action === "terminal")
+            win.openTerminalTab()
+        else if (action === "opencode")
+            win.openOpenCodeTab("")
+        else if (action === "agentFile")
+            win.openOpenCodeTab(backend.agentPromptForFile())
+        else if (action === "agentExplain")
+            win.openOpenCodeAction("explain")
+        else if (action === "agentReview")
+            win.openOpenCodeAction("review")
+        else if (action === "agentRefactor")
+            win.openOpenCodeAction("refactor")
+        else if (action === "agentFix")
+            win.openOpenCodeAction("fix")
+        else if (action === "beginReview")
+            backend.beginAgentReview()
+        else if (action === "acceptAgent")
+            backend.acceptAgentChanges()
+        else if (action === "discardAgent")
+            backend.discardAgentChanges()
+        else if (action === "find")
+            win.openFind()
+        else if (action === "replace")
+            win.openReplace()
+        else if (action === "findNext")
+            win.findNext()
+        else if (action === "quickOpen")
+            win.openQuickOpen()
+        else if (action === "repoSearch")
+            win.openRepoSearch()
+        else if (action === "goToLine")
+            win.openGoToLine()
+        else if (action === "closeTab")
+            win.closeActiveTab()
+        else if (action === "split")
+            win.toggleSplitView()
+        else if (action === "diffMode") {
+            win.diffSideBySide = !win.diffSideBySide
+            win.saveGeometry()
+        } else if (action === "changes") {
+            win.dockTab = 0
+        } else if (action === "history") {
+            win.dockTab = 1
+        } else if (action === "output") {
+            win.dockTab = 2
+        } else if (action === "problems") {
+            win.dockTab = 5
+        } else if (action === "stageAll")
+            backend.stageAll()
+        else if (action === "unstageAll")
+            backend.unstageAll()
+        else if (action === "commit") {
+            win.dockTab = 0
+            commitField.forceActiveFocus()
+        } else if (action === "push")
+            backend.push()
+        else if (action === "pull")
+            win.requestPull()
+        else if (action === "fetch")
+            backend.fetch()
+        else if (action === "gitTools")
+            win.openGitExtrasDialog()
+        else if (action === "branches")
+            win.openBranches()
+        else if (action === "fileHistory")
+            win.openFileHistory(backend.currentFile)
+        else if (action === "undoFile")
+            backend.undoFileOperation()
+        else if (action === "fontReset")
+            backend.setEditorFontDelta(0)
+        else if (action === "help")
+            help.open()
+        else if (action === "quit")
+            win.requestQuit()
+        else if (action === "task")
+            backend.runTask(arg)
+    }
+
+    // ------------------------------------------------------- project wizard
+
+    function openProjectWizard() {
+        win.projectParent = backend.projectsDir !== "" ? backend.projectsDir : "~/Projects"
+        win.projectName = ""
+        win.projectTemplate = "empty"
+        win.projectError = ""
+        projectWizard.open()
+        Qt.callLater(function () {
+            projectNameField.forceActiveFocus()
+            projectNameField.selectAll()
+        })
+    }
+
+    function templateLabel(id) {
+        if (id === "web")
+            return qsTr("Web page")
+        if (id === "python")
+            return qsTr("Python")
+        if (id === "node")
+            return qsTr("Node.js")
+        if (id === "qt")
+            return qsTr("Qt Widgets")
+        if (id === "rust")
+            return qsTr("Rust")
+        return qsTr("Blank repository")
+    }
+
+    function confirmProjectWizard() {
+        if (win.projectName.trim() === "") {
+            win.projectError = qsTr("Write a project name.")
+            return
+        }
+        if (backend.createProject(win.projectParent, win.projectName, win.projectTemplate)) {
+            win.projectError = ""
+            projectWizard.close()
+        } else {
+            win.projectError = backend.message
+        }
+    }
+
+    // ---------------------------------------------------------- git extras
+
+    function openGitExtrasDialog() {
+        win.newTagName = ""
+        win.newRemoteName = ""
+        win.newRemoteUrl = ""
+        win.stashMessage = ""
+        gitExtrasDialog.open()
+    }
+
+    function openFileHistory(path) {
+        if (path === "")
+            return
+        win.fileHistoryTarget = path
+        backend.showFileHistory(path)
+        fileHistoryDialog.open()
+    }
+
+    function showCommitFromHistory(hash) {
+        fileHistoryDialog.close()
+        win.dockTab = 1
+        backend.showCommit(hash)
+    }
+
+    // ------------------------------------------------------------ opencode
+
+    function openOpenCodeAction(kind) {
+        var verb = "Explain"
+        if (kind === "review")
+            verb = "Review"
+        else if (kind === "refactor")
+            verb = "Refactor"
+        else if (kind === "fix")
+            verb = "Fix bugs in"
+        var prompt = (backend.currentFile !== ""
+                      ? verb + " " + backend.currentFile + " in this repository."
+                      : verb + " this repository.")
+        if (editor.text !== "" && win.activeEditable())
+            prompt += "\n\n" + editor.text.slice(0, 6000)
+        backend.beginAgentReview()
+        win.openOpenCodeTab(prompt)
     }
 
     function findCountText() {
@@ -1340,10 +2339,25 @@ ApplicationWindow {
         win.sidebarPreferred = Number(ui.sidebarWidth) > 0 ? Number(ui.sidebarWidth) : 280
         win.dockPreferred = Number(ui.changesHeight) > 0 ? Number(ui.changesHeight) : 250
         win.diffSideBySide = String(ui.diffSideBySide) === "true"
+        win.agentModel = String(ui.agentModel || "")
         win.rebuildFileRows()
+        var savedTabs = ui.openTabs || []
+        for (var t = 0; t < savedTabs.length; ++t) {
+            if (backend.files.indexOf(String(savedTabs[t])) >= 0)
+                win.addOpenTab(String(savedTabs[t]))
+        }
         win.openDefaultFile()
+        if (backend.currentFile !== "" && !backend.externalFile)
+            win.addOpenTab(backend.currentFile)
+        var savedDock = Number(ui.dockTab) || 0
+        if (savedDock >= 0 && savedDock <= 5)
+            win.dockTab = savedDock
         if (String(ui.splitView) === "true")
             win.enableSplitView()
+        if (backend.repoValid && win.dockTab === 3)
+            Qt.callLater(win.openTerminalTab)
+        else if (backend.repoValid && win.dockTab === 4)
+            Qt.callLater(function () { win.openOpenCodeTab("") })
     }
 
     Connections {
@@ -1352,16 +2366,29 @@ ApplicationWindow {
         function onFilesChanged() {
             win.openDefaultFile()
             win.rebuildFileRows()
+            win.pruneOpenTabs()
             if (win.splitView && win.altBackend !== null && win.altBackend.currentFile === "")
                 win.openAltDefaultFile()
         }
 
         function onFileContentChanged() {
-            if (editor.text !== backend.fileContent) {
+            const activePath = backend.currentFile
+            if (win.tabSwitchTarget === activePath && activePath !== ""
+                    && Object.prototype.hasOwnProperty.call(win.tabBuffers, activePath)) {
+                win.suppressDraft = true
+                if (editor.text !== win.tabBuffers[activePath])
+                    editor.text = win.tabBuffers[activePath]
+                win.suppressDraft = false
+                win.draftCheckedFor = activePath
+                win.setTabBuffer(activePath, editor.text, editor.text !== backend.fileContent)
+            } else if (editor.text !== backend.fileContent) {
                 win.suppressDraft = true
                 editor.text = backend.fileContent
                 win.suppressDraft = false
+                if (activePath !== "" && !backend.externalFile)
+                    win.setTabBuffer(activePath, "", false)
             }
+            win.tabSwitchTarget = ""
             if (backend.currentFile !== "" && !win.isPreview) {
                 const path = backend.currentFile
                 Qt.callLater(function () { win.checkDraftFor(path) })
@@ -1371,6 +2398,8 @@ ApplicationWindow {
         function onCurrentFileChanged() {
             // Text is refreshed by onFileContentChanged; a rename only changes
             // the path, so unsaved edits must stay in the editor.
+            if (backend.currentFile !== "" && backend.repoValid && !backend.externalFile)
+                win.addOpenTab(backend.currentFile)
             if (win.isPreview) {
                 win.findVisible = false
                 win.findPositions = []
@@ -1409,10 +2438,23 @@ ApplicationWindow {
         function onRepoChanged() {
             searchField.text = ""
             win.expandedDirs = ({})
+            win.openTabs = []
+            win.tabBuffers = ({})
+            win.tabDirtyMap = ({})
+            win.tabSwitchTarget = ""
             win.rebuildFileRows()
             win.altPendingFile = ""
             if (win.altBackend !== null)
                 win.altBackend.setRepoPath(backend.repoPath)
+            terminalSession.stop()
+            agentSession.stop()
+            win.terminalRepo = ""
+            win.agentRepo = ""
+            win.agentRunningPrompt = ""
+            if (win.dockTab === 3)
+                win.openTerminalTab()
+            else if (win.dockTab === 4)
+                win.openOpenCodeTab("")
         }
 
         function onOperationFinished(operation, ok) {
@@ -1478,18 +2520,24 @@ ApplicationWindow {
 
     // This is an app you type into most of the time, so shortcuts live on Ctrl
     // and F1 instead of bare letters.
-    Shortcut { sequences: [StandardKey.Save]; onActivated: win.saveCurrent() }
-    Shortcut { sequences: [StandardKey.Quit]; onActivated: win.requestQuit() }
-    Shortcut { sequence: "Ctrl+R"; onActivated: backend.refresh() }
-    Shortcut { sequence: "Ctrl+O"; onActivated: backend.openAgent() }
-    Shortcut { sequence: "Ctrl+Shift+O"; onActivated: backend.openAgentWithFile() }
-    Shortcut { sequence: "Ctrl+Shift+T"; onActivated: backend.openTerminal() }
-    Shortcut { sequence: "Ctrl+F"; onActivated: win.openFind() }
-    Shortcut { sequence: "Ctrl+P"; onActivated: win.openQuickOpen() }
-    Shortcut { sequence: "Ctrl+Shift+F"; onActivated: win.openRepoSearch() }
-    Shortcut { sequence: "Ctrl+N"; onActivated: win.openNewFileDialog() }
-    Shortcut { sequence: "Ctrl+,"; onActivated: win.openSettings() }
-    Shortcut { objectName: "splitShortcut"; sequence: "Ctrl+\\"; onActivated: win.toggleSplitView() }
+    Shortcut { sequence: backend.shortcut("save"); onActivated: win.saveCurrent() }
+    Shortcut { sequence: backend.shortcut("quit"); onActivated: win.requestQuit() }
+    Shortcut { sequence: backend.shortcut("refresh"); onActivated: backend.refresh() }
+    Shortcut { sequence: backend.shortcut("openAgent"); onActivated: win.openOpenCodeTab("") }
+    Shortcut { sequence: backend.shortcut("agentFile"); onActivated: win.openOpenCodeTab(backend.agentPromptForFile()) }
+    Shortcut { sequence: backend.shortcut("terminal"); onActivated: win.openTerminalTab() }
+    Shortcut { sequence: backend.shortcut("find"); onActivated: win.openFind() }
+    Shortcut { sequence: backend.shortcut("replace"); onActivated: win.openReplace() }
+    Shortcut { sequence: backend.shortcut("findNext"); onActivated: win.findNext() }
+    Shortcut { sequence: backend.shortcut("quickOpen"); onActivated: win.openQuickOpen() }
+    Shortcut { sequence: backend.shortcut("repoSearch"); onActivated: win.openRepoSearch() }
+    Shortcut { sequence: backend.shortcut("newFile"); onActivated: win.openNewFileDialog() }
+    Shortcut { sequence: backend.shortcut("newProject"); onActivated: win.openProjectWizard() }
+    Shortcut { sequence: backend.shortcut("settings"); onActivated: win.openSettings() }
+    Shortcut { sequence: backend.shortcut("github"); onActivated: win.openGithubDialog() }
+    Shortcut { sequence: backend.shortcut("commandPalette"); onActivated: win.openPalette() }
+    Shortcut { sequence: backend.shortcut("goToLine"); onActivated: win.openGoToLine() }
+    Shortcut { objectName: "splitShortcut"; sequence: backend.shortcut("split"); onActivated: win.toggleSplitView() }
     Shortcut {
         sequence: "Ctrl+Shift+V"
         onActivated: if (win.isMarkup) win.showMarkupPreview = !win.showMarkupPreview
@@ -1591,6 +2639,15 @@ ApplicationWindow {
                         ToolTip.text: qsTr("Change repository")
                     }
                     CompactButton {
+                        objectName: "newProjectButton"
+                        Layout.maximumWidth: 150
+                        text: win.compactLayout ? "+" : qsTr("New project")
+                        outline: true
+                        onClicked: win.openProjectWizard()
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Create a project from a template (Ctrl+Shift+N)")
+                    }
+                    CompactButton {
                         objectName: "githubButton"
                         Layout.maximumWidth: 150
                         text: qsTr("GitHub")
@@ -1623,35 +2680,35 @@ ApplicationWindow {
 
                     CompactButton {
                         objectName: "pullButton"
-                        text: qsTr("Pull")
+                        text: win.compactLayout ? "↓" : qsTr("Pull")
                         enabled: !backend.busy && backend.branch !== ""
                         onClicked: win.requestPull()
                     }
                     CompactButton {
                         objectName: "pushButton"
-                        text: qsTr("Push")
+                        text: win.compactLayout ? "↑" : qsTr("Push")
                         enabled: !backend.busy && backend.branch !== ""
                         onClicked: backend.push()
                     }
                     VDivider {}
                     CompactButton {
                         objectName: "refreshButton"
-                        text: qsTr("Refresh")
+                        text: win.compactLayout ? "↻" : qsTr("Refresh")
                         enabled: !backend.busy
                         onClicked: backend.refresh()
                     }
                     CompactButton {
                         objectName: "terminalButton"
-                        text: qsTr("Terminal")
+                        text: win.compactLayout ? ">_" : qsTr("Terminal")
                         enabled: backend.repoValid
-                        onClicked: backend.openTerminal()
+                        onClicked: win.openTerminalTab()
                         ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Open a terminal in the repository")
+                        ToolTip.text: qsTr("Open the terminal tab")
                     }
                     VDivider {}
                     CompactButton {
                         objectName: "settingsButton"
-                        text: qsTr("Settings")
+                        text: win.compactLayout ? "⚙" : qsTr("Settings")
                         onClicked: win.openSettings()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Repository path and editor font size")
@@ -1661,9 +2718,9 @@ ApplicationWindow {
                         text: "opencode"
                         Layout.leftMargin: 2
                         enabled: backend.repoValid
-                        onClicked: backend.openAgent()
+                        onClicked: win.openOpenCodeTab("")
                         ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Open opencode in the repository")
+                        ToolTip.text: qsTr("Open the opencode tab")
                     }
                 }
             }
@@ -1717,6 +2774,15 @@ ApplicationWindow {
                                 font.letterSpacing: 0.8
                                 color: win.mutedText
                                 leftPadding: 4
+                            }
+                            CompactButton {
+                                objectName: "undoFileButton"
+                                visible: backend.canUndoFile
+                                dense: true
+                                text: qsTr("Undo")
+                                onClicked: backend.undoFileOperation()
+                                ToolTip.visible: hovered
+                                ToolTip.text: backend.fileUndoLabel
                             }
                             CompactButton {
                                 id: newFileButton
@@ -1968,6 +3034,7 @@ ApplicationWindow {
                                 VDivider {}
                                 CompactButton {
                                     objectName: "undoButton"
+                                    visible: !win.compactLayout
                                     text: qsTr("Undo")
                                     font.pixelSize: theme.textSize
                                     leftPadding: 7
@@ -1979,6 +3046,7 @@ ApplicationWindow {
                                 }
                                 CompactButton {
                                     objectName: "redoButton"
+                                    visible: !win.compactLayout
                                     text: qsTr("Redo")
                                     font.pixelSize: theme.textSize
                                     leftPadding: 7
@@ -2003,6 +3071,7 @@ ApplicationWindow {
                                 VDivider {}
                                 CompactButton {
                                     objectName: "previewButton"
+                                    visible: !win.compactLayout
                                     text: qsTr("Preview")
                                     font.pixelSize: theme.textSize
                                     leftPadding: 7
@@ -2019,7 +3088,7 @@ ApplicationWindow {
                                     leftPadding: 7
                                     rightPadding: 7
                                     enabled: backend.currentFile !== "" && !backend.busy
-                                    onClicked: backend.openAgentWithFile()
+                                    onClicked: win.openOpenCodeTab(backend.agentPromptForFile())
                                     ToolTip.visible: hovered
                                     ToolTip.text: qsTr("Open opencode with the current file as context (Ctrl+Shift+O)")
                                 }
@@ -2040,6 +3109,7 @@ ApplicationWindow {
                                 }
                                 CompactButton {
                                     objectName: "splitViewButton"
+                                    visible: !win.compactLayout
                                     text: win.splitView ? qsTr("Single view") : qsTr("Split view")
                                     font.pixelSize: theme.textSize
                                     leftPadding: 7
@@ -2065,6 +3135,17 @@ ApplicationWindow {
                                         y: fileActionsButton.height
                                         x: win.rightToLeft ? fileActionsButton.width - width : 0
                                         AppMenuItem {
+                                            text: qsTr("Go to line…")
+                                            enabled: win.activeEditable()
+                                            onTriggered: win.openGoToLine()
+                                        }
+                                        AppMenuItem {
+                                            text: qsTr("Format file")
+                                            enabled: win.activeEditable()
+                                            onTriggered: win.formatCurrentFile()
+                                        }
+                                        AppMenuSeparator {}
+                                        AppMenuItem {
                                             text: qsTr("Rename…")
                                             enabled: backend.currentFile !== ""
                                             onTriggered: win.openRenameDialog(backend.currentFile)
@@ -2085,6 +3166,18 @@ ApplicationWindow {
                                             enabled: backend.currentFile !== ""
                                             onTriggered: win.runGuarded("reload", "")
                                         }
+                                        AppMenuItem {
+                                            text: qsTr("File history")
+                                            enabled: backend.currentFile !== ""
+                                            onTriggered: win.openFileHistory(backend.currentFile)
+                                        }
+                                        AppMenuSeparator {}
+                                        AppMenuItem {
+                                            text: backend.fileUndoLabel !== ""
+                                                  ? backend.fileUndoLabel : qsTr("Undo last delete or rename")
+                                            enabled: backend.canUndoFile
+                                            onTriggered: backend.undoFileOperation()
+                                        }
                                     }
                                 }
                                 PrimaryButton {
@@ -2103,7 +3196,11 @@ ApplicationWindow {
                         Rectangle {
                             visible: win.findVisible
                             Layout.fillWidth: true
-                            Layout.preferredHeight: visible ? Math.max(44, win.controlHeight + 14) : 0
+                            Layout.preferredHeight: visible
+                                                    ? Math.max(44, win.controlHeight + 14)
+                                                      + (win.replaceVisible
+                                                         ? Math.max(34, win.denseControlHeight + 12) : 0)
+                                                    : 0
                             color: win.mix(win.chromeBackground, theme.background, 0.45)
 
                             Rectangle {
@@ -2115,59 +3212,110 @@ ApplicationWindow {
                                 opacity: 0.75
                             }
 
-                            RowLayout {
+                            ColumnLayout {
                                 anchors.fill: parent
                                 anchors.leftMargin: 12
                                 anchors.rightMargin: 12
                                 anchors.topMargin: 6
                                 anchors.bottomMargin: 6
-                                spacing: 8
+                                spacing: 4
 
-                                AppField {
-                                    id: findField
-                                    objectName: "findField"
-                                    Layout.preferredWidth: 240
-                                    placeholderText: qsTr("Find in file")
-                                    selectByMouse: true
-                                    onTextChanged: if (win.findVisible) win.updateFind(true)
-                                    onAccepted: win.findNext()
-                                    Keys.onEscapePressed: win.closeFind()
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    AppField {
+                                        id: findField
+                                        objectName: "findField"
+                                        Layout.preferredWidth: win.compactLayout ? 190 : 240
+                                        placeholderText: qsTr("Find in file")
+                                        selectByMouse: true
+                                        onTextChanged: if (win.findVisible) win.updateFind(true)
+                                        onAccepted: win.findNext()
+                                        Keys.onEscapePressed: win.closeFind()
+                                    }
+                                    AppCheckBox {
+                                        id: matchCaseBox
+                                        objectName: "matchCaseBox"
+                                        text: qsTr("Match case")
+                                        onCheckedChanged: if (win.findVisible) win.updateFind(true)
+                                    }
+                                    Label {
+                                        id: findCount
+                                        objectName: "findCount"
+                                        Layout.preferredWidth: 90
+                                        font.pixelSize: theme.textSize
+                                        color: (win.findPositions.length === 0 && findField.text !== "")
+                                               ? win.dangerColor : win.mutedText
+                                        text: win.findCountText()
+                                    }
+                                    CompactButton {
+                                        objectName: "findPreviousButton"
+                                        text: qsTr("Previous")
+                                        font.pixelSize: theme.textSize
+                                        enabled: win.findPositions.length > 0
+                                        onClicked: win.findPrevious()
+                                    }
+                                    CompactButton {
+                                        objectName: "findNextButton"
+                                        text: qsTr("Next")
+                                        font.pixelSize: theme.textSize
+                                        enabled: win.findPositions.length > 0
+                                        onClicked: win.findNext()
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    CompactButton {
+                                        objectName: "replaceToggleButton"
+                                        text: win.replaceVisible ? qsTr("Hide replace") : qsTr("Replace")
+                                        font.pixelSize: theme.textSize
+                                        accentText: win.replaceVisible
+                                        onClicked: win.replaceVisible = !win.replaceVisible
+                                    }
+                                    CompactButton {
+                                        objectName: "findCloseButton"
+                                        text: qsTr("Close")
+                                        font.pixelSize: theme.textSize
+                                        onClicked: win.closeFind()
+                                    }
                                 }
-                                AppCheckBox {
-                                    id: matchCaseBox
-                                    objectName: "matchCaseBox"
-                                    text: qsTr("Match case")
-                                    onCheckedChanged: if (win.findVisible) win.updateFind(true)
-                                }
-                                Label {
-                                    id: findCount
-                                    objectName: "findCount"
-                                    Layout.preferredWidth: 90
-                                    font.pixelSize: theme.textSize
-                                    color: (win.findPositions.length === 0 && findField.text !== "")
-                                           ? win.dangerColor : win.mutedText
-                                    text: win.findCountText()
-                                }
-                                CompactButton {
-                                    objectName: "findPreviousButton"
-                                    text: qsTr("Previous")
-                                    font.pixelSize: theme.textSize
-                                    enabled: win.findPositions.length > 0
-                                    onClicked: win.findPrevious()
-                                }
-                                CompactButton {
-                                    objectName: "findNextButton"
-                                    text: qsTr("Next")
-                                    font.pixelSize: theme.textSize
-                                    enabled: win.findPositions.length > 0
-                                    onClicked: win.findNext()
-                                }
-                                Item { Layout.fillWidth: true }
-                                CompactButton {
-                                    objectName: "findCloseButton"
-                                    text: qsTr("Close")
-                                    font.pixelSize: theme.textSize
-                                    onClicked: win.closeFind()
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    visible: win.replaceVisible
+                                    spacing: 8
+
+                                    AppField {
+                                        id: replaceField
+                                        objectName: "replaceField"
+                                        Layout.fillWidth: true
+                                        Layout.maximumWidth: 420
+                                        placeholderText: qsTr("Replace with")
+                                        selectByMouse: true
+                                        onAccepted: win.replaceCurrentInFile()
+                                        Keys.onEscapePressed: win.closeFind()
+                                    }
+                                    CompactButton {
+                                        objectName: "replaceCurrentButton"
+                                        text: qsTr("Replace")
+                                        font.pixelSize: theme.textSize
+                                        enabled: win.findPositions.length > 0
+                                        onClicked: win.replaceCurrentInFile()
+                                    }
+                                    CompactButton {
+                                        objectName: "replaceAllButton"
+                                        text: qsTr("Replace all")
+                                        font.pixelSize: theme.textSize
+                                        enabled: findField.text !== "" && win.activeEditable()
+                                        onClicked: win.replaceAllInFile()
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideRight
+                                        text: qsTr("Only in the current file")
+                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                        color: win.subtleText
+                                    }
                                 }
                             }
                         }
@@ -2183,6 +3331,106 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 spacing: 0
+
+                        // Open file tabs with per-tab dirty indicators.
+                        Rectangle {
+                            visible: win.openTabs.length > 0 && backend.repoValid
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: visible ? Math.max(32, win.denseControlHeight + 8) : 0
+                            color: win.chromeBackground
+                            clip: true
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                height: 1
+                                color: win.borderColor
+                                opacity: 0.75
+                            }
+
+                            ListView {
+                                id: editorTabList
+                                objectName: "editorTabList"
+                                anchors.fill: parent
+                                anchors.leftMargin: 4
+                                anchors.rightMargin: 4
+                                orientation: ListView.Horizontal
+                                spacing: 1
+                                clip: true
+                                model: win.openTabs
+                                delegate: Rectangle {
+                                    id: editorTab
+                                    required property string modelData
+                                    readonly property bool active: editorTab.modelData === backend.currentFile
+                                    readonly property bool dirtyTab: win.isTabDirty(editorTab.modelData)
+                                    width: Math.min(220, Math.max(92, tabLabel.implicitWidth
+                                                    + (editorTab.dirtyTab ? 14 : 0) + 34))
+                                    height: editorTabList.height
+                                    radius: Math.min(6, theme.radius)
+                                    color: editorTab.active ? theme.background
+                                           : (tabMouse.containsMouse ? win.hoverFill : "transparent")
+
+                                    Rectangle {
+                                        visible: editorTab.active
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 8
+                                        height: 2
+                                        radius: 1
+                                        color: theme.accent
+                                    }
+                                    MouseArea {
+                                        id: tabMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                                        onClicked: function (mouse) {
+                                            if (mouse.button === Qt.MiddleButton)
+                                                win.closeTab(editorTab.modelData)
+                                            else
+                                                win.switchTab(editorTab.modelData)
+                                        }
+                                    }
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 2
+                                        spacing: 4
+
+                                        Label {
+                                            id: tabLabel
+                                            Layout.fillWidth: true
+                                            text: editorTab.modelData
+                                            elide: Text.ElideMiddle
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            font.bold: editorTab.active
+                                            color: editorTab.active ? theme.foreground : win.mutedText
+                                        }
+                                        Label {
+                                            visible: editorTab.dirtyTab
+                                            text: "●"
+                                            font.pixelSize: Math.max(7, theme.textSize - 3)
+                                            color: win.warningColor
+                                        }
+                                        CompactButton {
+                                            objectName: "tabCloseButton"
+                                            dense: true
+                                            text: "×"
+                                            leftPadding: 3
+                                            rightPadding: 3
+                                            Layout.preferredWidth: 20
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: win.closeTab(editorTab.modelData)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Close tab")
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         Rectangle {
                             id: diskBanner
@@ -2582,9 +3830,10 @@ ApplicationWindow {
                                                 pdfSearchTimer.stop()
                                                 backend.searchPdf(text)
                                             }
-                                            Keys.onEscapePressed: {
+                                            Keys.onEscapePressed: function (event) {
                                                 text = ""
                                                 backend.searchPdf("")
+                                                event.accepted = true
                                             }
                                         }
                                         CompactButton {
@@ -2767,6 +4016,11 @@ ApplicationWindow {
                                     Layout.alignment: Qt.AlignHCenter
                                     spacing: 10
 
+                                    SecondaryButton {
+                                        objectName: "welcomeNewProjectButton"
+                                        text: qsTr("New project")
+                                        onClicked: win.openProjectWizard()
+                                    }
                                     SecondaryButton {
                                         objectName: "welcomeGithubButton"
                                         text: qsTr("GitHub projects")
@@ -3170,7 +4424,12 @@ ApplicationWindow {
                                     model: [
                                         { label: qsTr("Changes") },
                                         { label: qsTr("History") },
-                                        { label: backend.scriptRunning ? qsTr("Output ●") : qsTr("Output") }
+                                        { label: backend.scriptRunning ? qsTr("Output ●") : qsTr("Output") },
+                                        { label: qsTr("Terminal") },
+                                        { label: "opencode" },
+                                        { label: backend.diagnostics.length > 0
+                                                     ? qsTr("Problems") + " " + backend.diagnostics.length
+                                                     : qsTr("Problems") }
                                     ]
                                     delegate: Item {
                                         id: dockTabItem
@@ -3218,6 +4477,15 @@ ApplicationWindow {
                                     }
                                 }
                                 Item { Layout.fillWidth: true }
+                                CompactButton {
+                                    objectName: "terminalRestartButton"
+                                    visible: win.dockTab === 3 || win.dockTab === 4
+                                    text: qsTr("Restart")
+                                    dense: true
+                                    onClicked: win.restartTerminalTab()
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Restart this terminal session")
+                                }
                                 Label {
                                     visible: win.dockTab === 2 && backend.scriptRunning
                                     text: qsTr("Running %1…").arg(backend.runningScript)
@@ -3280,10 +4548,39 @@ ApplicationWindow {
                                     AppField {
                                         id: commitField
                                         objectName: "commitField"
-                                        Layout.preferredWidth: 250
+                                        Layout.preferredWidth: win.compactLayout ? 170 : 230
                                         placeholderText: qsTr("Commit message")
                                         selectByMouse: true
                                         onAccepted: if (commitButton.enabled) backend.commit(text)
+                                    }
+                                    CompactButton {
+                                        objectName: "commitSuggestButton"
+                                        text: qsTr("Suggest")
+                                        font.pixelSize: theme.textSize
+                                        leftPadding: 7
+                                        rightPadding: 7
+                                        enabled: backend.changes.length > 0
+                                        onClicked: commitSuggestMenu.open()
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Suggested commit messages")
+
+                                        AppMenu {
+                                            id: commitSuggestMenu
+                                            y: parent.height
+                                            width: 300
+                                            Repeater {
+                                                model: commitSuggestMenu.opened
+                                                       ? backend.commitMessageSuggestions() : []
+                                                delegate: AppMenuItem {
+                                                    required property string modelData
+                                                    text: modelData
+                                                    onTriggered: {
+                                                        commitField.text = modelData
+                                                        commitField.forceActiveFocus()
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     SecondaryButton {
                                         id: commitButton
@@ -3296,10 +4593,101 @@ ApplicationWindow {
                                     PrimaryButton {
                                         id: commitPushButton
                                         objectName: "commitPushButton"
-                                        text: qsTr("Commit and push")
+                                        text: win.compactLayout ? qsTr("Commit & push") : qsTr("Commit and push")
                                         enabled: backend.changes.length > 0
                                                  && commitField.text.trim() !== "" && !backend.busy
                                         onClicked: backend.commitAndPush(commitField.text)
+                                    }
+                                }
+
+                                // Git extras and opencode change review.
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+
+                                    CompactButton {
+                                        objectName: "stashButton"
+                                        dense: true
+                                        text: qsTr("Stash")
+                                        enabled: !backend.busy && backend.changes.length > 0
+                                        onClicked: backend.stashSave("")
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Save all changes in a stash")
+                                    }
+                                    CompactButton {
+                                        objectName: "gitToolsButton"
+                                        dense: true
+                                        text: qsTr("Stashes, remotes & tags")
+                                        enabled: backend.repoValid
+                                        onClicked: win.openGitExtrasDialog()
+                                    }
+                                    CompactButton {
+                                        objectName: "compareBranchesButton"
+                                        dense: true
+                                        text: qsTr("Compare branches")
+                                        enabled: backend.branches.length > 1
+                                        onClicked: win.openBranches()
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    CompactButton {
+                                        objectName: "agentReviewButton"
+                                        dense: true
+                                        text: backend.agentReviewActive
+                                              ? qsTr("Review opencode changes")
+                                              : qsTr("Prepare opencode review")
+                                        accentText: backend.agentReviewActive
+                                        enabled: backend.repoValid
+                                        onClicked: {
+                                            if (backend.agentReviewActive)
+                                                win.dockTab = 0
+                                            else
+                                                backend.beginAgentReview()
+                                        }
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: qsTr("Snapshot the working tree before opencode edits it")
+                                    }
+                                }
+
+                                Rectangle {
+                                    objectName: "agentReviewBanner"
+                                    visible: backend.agentReviewActive
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: visible ? Math.max(36, win.denseControlHeight + 12) : 0
+                                    color: win.tinted(theme.accent, 0.12)
+                                    radius: Math.min(6, theme.radius)
+                                    border.width: 1
+                                    border.color: win.tinted(theme.accent, 0.35)
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 6
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: backend.agentChangedPaths.length > 0
+                                                  ? qsTr("opencode changed %Ln files", "",
+                                                         backend.agentChangedPaths.length)
+                                                  : qsTr("Reviewing opencode changes")
+                                            font.pixelSize: theme.textSize
+                                            color: theme.foreground
+                                        }
+                                        CompactButton {
+                                            objectName: "acceptAgentButton"
+                                            dense: true
+                                            accentText: true
+                                            text: qsTr("Keep changes")
+                                            onClicked: backend.acceptAgentChanges()
+                                        }
+                                        CompactButton {
+                                            objectName: "discardAgentButton"
+                                            dense: true
+                                            dangerText: true
+                                            text: qsTr("Discard changes")
+                                            onClicked: backend.discardAgentChanges()
+                                        }
                                     }
                                 }
 
@@ -3548,6 +4936,54 @@ ApplicationWindow {
                                                         }
                                                         ToolTip.visible: hovered
                                                         ToolTip.text: qsTr("Switch between unified and side-by-side diff")
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                visible: backend.diffPath !== "" && win.diffHunks.length > 0
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: visible
+                                                                        ? Math.max(30, win.denseControlHeight + 6) : 0
+                                                color: win.mix(win.chromeBackground, theme.background, 0.35)
+
+                                                Rectangle {
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.bottom: parent.bottom
+                                                    height: 1
+                                                    color: win.softBorder
+                                                }
+
+                                                ListView {
+                                                    id: hunkList
+                                                    objectName: "diffHunkList"
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 6
+                                                    anchors.rightMargin: 6
+                                                    orientation: ListView.Horizontal
+                                                    spacing: 4
+                                                    clip: true
+                                                    model: win.diffHunks
+                                                    delegate: CompactButton {
+                                                        objectName: "stageHunkButton"
+                                                        required property var modelData
+                                                        dense: true
+                                                        width: implicitWidth
+                                                        text: win.diffIsStaged()
+                                                              ? qsTr("Unstage hunk %1").arg(modelData.index + 1)
+                                                              : qsTr("Stage hunk %1").arg(modelData.index + 1)
+                                                        enabled: !backend.busy && backend.diffPath !== ""
+                                                        onClicked: {
+                                                            if (win.diffIsStaged())
+                                                                backend.unstageHunk(backend.diffPath,
+                                                                                    modelData.index)
+                                                            else
+                                                                backend.stageHunk(backend.diffPath,
+                                                                                  modelData.index)
+                                                        }
+                                                        ToolTip.visible: hovered
+                                                        ToolTip.text: modelData.text
                                                     }
                                                 }
                                             }
@@ -3821,6 +5257,20 @@ ApplicationWindow {
                                         ToolTip.visible: hovered
                                         ToolTip.text: qsTr("Check GitHub for changes without merging them")
                                     }
+                                    CompactButton {
+                                        objectName: "historyGitToolsButton"
+                                        dense: true
+                                        text: qsTr("Git tools")
+                                        enabled: backend.repoValid
+                                        onClicked: win.openGitExtrasDialog()
+                                    }
+                                    CompactButton {
+                                        objectName: "historyCompareButton"
+                                        dense: true
+                                        text: qsTr("Compare")
+                                        enabled: backend.branches.length > 1
+                                        onClicked: win.openBranches()
+                                    }
                                 }
 
                                 RowLayout {
@@ -3849,6 +5299,7 @@ ApplicationWindow {
                                             delegate: Rectangle {
                                                 id: commitRow
                                                 required property var modelData
+                                                required property int index
                                                 readonly property bool selected: backend.commitDetailHash === commitRow.modelData.hash
                                                 width: ListView.view.width
                                                 height: Math.max(32, theme.textSize + 18)
@@ -3880,10 +5331,30 @@ ApplicationWindow {
                                                 }
                                                 RowLayout {
                                                     anchors.fill: parent
-                                                    anchors.leftMargin: 10
+                                                    anchors.leftMargin: 6
                                                     anchors.rightMargin: 8
                                                     spacing: 8
 
+                                                    Item {
+                                                        Layout.preferredWidth: 14
+                                                        Layout.fillHeight: true
+
+                                                        Rectangle {
+                                                            anchors.centerIn: parent
+                                                            width: 2
+                                                            height: parent.height
+                                                            color: win.softBorder
+                                                        }
+                                                        Rectangle {
+                                                            anchors.centerIn: parent
+                                                            width: 9
+                                                            height: 9
+                                                            radius: 4.5
+                                                            color: commitRow.index === 0 ? theme.accent
+                                                                   : commitRow.index % 2 === 0
+                                                                     ? win.successColor : win.warningColor
+                                                        }
+                                                    }
                                                     Label {
                                                         Layout.preferredWidth: 60
                                                         text: commitRow.modelData.hash
@@ -4075,6 +5546,45 @@ ApplicationWindow {
                                     }
                                 }
 
+                                // Detected project tasks from package.json, Makefile,
+                                // Cargo.toml and pyproject.toml.
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        text: qsTr("Tasks")
+                                        font.bold: true
+                                        font.pixelSize: theme.textSize + 1
+                                        color: theme.foreground
+                                        Layout.rightMargin: 4
+                                    }
+                                    Repeater {
+                                        model: backend.tasks
+                                        delegate: SecondaryButton {
+                                            id: taskButton
+                                            objectName: "taskButton"
+                                            required property var modelData
+                                            dense: true
+                                            text: String(taskButton.modelData.label)
+                                            enabled: !backend.scriptRunning
+                                            focusPolicy: Qt.NoFocus
+                                            font.pixelSize: theme.textSize
+                                            onClicked: backend.runTask(String(taskButton.modelData.id))
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Run %1 in the repository").arg(
+                                                                String(taskButton.modelData.label))
+                                        }
+                                    }
+                                    Label {
+                                        visible: backend.tasks.length === 0
+                                        text: qsTr("No project tasks found")
+                                        color: win.mutedText
+                                        font.pixelSize: theme.textSize
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+
                                 Rectangle {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
@@ -4115,6 +5625,277 @@ ApplicationWindow {
                                             text: backend.output
                                             background: Rectangle { color: "transparent" }
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Terminal tab: an embedded shell in the repository.
+                        Item {
+                            visible: win.dockTab === 3
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+
+                            TerminalPane {
+                                id: terminalPane
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                session: terminalSession
+                                inputObjectName: "terminalInput"
+                            }
+                        }
+
+                        // opencode tab: the agent in an embedded terminal with
+                        // quick actions, model selection and change review.
+                        Item {
+                            visible: win.dockTab === 4
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 0
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: Math.max(34, win.denseControlHeight + 10)
+                                    color: win.mix(win.chromeBackground, theme.background, 0.35)
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 1
+                                        color: win.softBorder
+                                    }
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 8
+                                        spacing: 4
+
+                                        CompactButton {
+                                            objectName: "agentExplainButton"
+                                            dense: true
+                                            text: qsTr("Explain")
+                                            enabled: backend.repoValid
+                                            onClicked: win.openOpenCodeAction("explain")
+                                        }
+                                        CompactButton {
+                                            objectName: "agentReviewFileButton"
+                                            dense: true
+                                            text: qsTr("Review")
+                                            enabled: backend.repoValid
+                                            onClicked: win.openOpenCodeAction("review")
+                                        }
+                                        CompactButton {
+                                            objectName: "agentRefactorButton"
+                                            dense: true
+                                            text: qsTr("Refactor")
+                                            enabled: backend.repoValid
+                                            onClicked: win.openOpenCodeAction("refactor")
+                                        }
+                                        CompactButton {
+                                            objectName: "agentFixButton"
+                                            dense: true
+                                            text: qsTr("Fix")
+                                            enabled: backend.repoValid
+                                            onClicked: win.openOpenCodeAction("fix")
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        CompactButton {
+                                            objectName: "agentAcceptButton"
+                                            dense: true
+                                            visible: backend.agentReviewActive
+                                            accentText: true
+                                            text: qsTr("Keep")
+                                            onClicked: backend.acceptAgentChanges()
+                                        }
+                                        CompactButton {
+                                            objectName: "agentDiscardButton"
+                                            dense: true
+                                            visible: backend.agentReviewActive
+                                            dangerText: true
+                                            text: qsTr("Discard")
+                                            onClicked: backend.discardAgentChanges()
+                                        }
+                                    }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 8
+                                    Layout.rightMargin: 8
+                                    Layout.topMargin: 4
+                                    spacing: 6
+
+                                    Label {
+                                        text: qsTr("Model")
+                                        font.pixelSize: theme.textSize
+                                        color: win.mutedText
+                                    }
+                                    AppField {
+                                        id: agentModelField
+                                        objectName: "agentModelField"
+                                        Layout.preferredWidth: 240
+                                        Layout.fillWidth: false
+                                        implicitHeight: win.denseControlHeight
+                                        placeholderText: qsTr("Default model (e.g. provider/model)")
+                                        selectByMouse: true
+                                        text: win.agentModel
+                                        onTextChanged: win.agentModel = text
+                                        onAccepted: {
+                                            if (backend.repoValid)
+                                                win.openOpenCodeTab("")
+                                        }
+                                    }
+                                    CompactButton {
+                                        objectName: "agentApplyModelButton"
+                                        dense: true
+                                        text: qsTr("Apply")
+                                        enabled: backend.repoValid
+                                        onClicked: win.openOpenCodeTab("")
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+
+                                TerminalPane {
+                                    id: agentPane
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    Layout.margins: 8
+                                    session: agentSession
+                                    inputObjectName: "agentInput"
+                                }
+                            }
+                        }
+
+                        // Problems tab: diagnostics for the current file.
+                        Item {
+                            visible: win.dockTab === 5
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 8
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Label {
+                                        text: backend.diagnostics.length > 0
+                                              ? qsTr("Problems (%1)").arg(backend.diagnostics.length)
+                                              : qsTr("Problems")
+                                        font.bold: true
+                                        font.pixelSize: theme.textSize + 1
+                                        color: theme.foreground
+                                    }
+                                    Label {
+                                        visible: backend.diagnosticsRunning
+                                        text: qsTr("Checking…")
+                                        color: theme.accent
+                                        font.pixelSize: theme.textSize
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    CompactButton {
+                                        objectName: "runDiagnosticsButton"
+                                        dense: true
+                                        text: qsTr("Check again")
+                                        onClicked: backend.runDiagnostics()
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                    color: win.panelBackground
+                                    border.width: 1
+                                    border.color: win.borderColor
+                                    radius: Math.min(6, theme.radius)
+                                    clip: true
+
+                                    ListView {
+                                        id: diagnosticsList
+                                        objectName: "diagnosticsList"
+                                        anchors.fill: parent
+                                        anchors.margins: 4
+                                        clip: true
+                                        spacing: 2
+                                        model: backend.diagnostics
+                                        ScrollBar.vertical: ScrollBar {}
+                                        delegate: Rectangle {
+                                            id: diagnosticRow
+                                            required property var modelData
+                                            width: ListView.view.width
+                                            height: Math.max(38, theme.textSize * 2 + 14)
+                                            radius: Math.min(6, theme.radius)
+                                            color: diagMouse.containsMouse ? win.hoverFill : "transparent"
+
+                                            MouseArea {
+                                                id: diagMouse
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                onClicked: win.goToLocation(
+                                                               String(diagnosticRow.modelData.path),
+                                                               Number(diagnosticRow.modelData.line || 1))
+                                            }
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 10
+                                                spacing: 8
+
+                                                Rectangle {
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    implicitWidth: 8
+                                                    implicitHeight: 8
+                                                    radius: 4
+                                                    color: String(diagnosticRow.modelData.severity) === "warning"
+                                                           ? win.warningColor : win.dangerColor
+                                                }
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 1
+
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: String(diagnosticRow.modelData.path)
+                                                              + ":" + String(diagnosticRow.modelData.line || 1)
+                                                        elide: Text.ElideMiddle
+                                                        font.family: "monospace"
+                                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                        color: theme.accent
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: String(diagnosticRow.modelData.message || "")
+                                                        elide: Text.ElideRight
+                                                        font.pixelSize: theme.textSize
+                                                        color: theme.foreground
+                                                    }
+                                                }
+                                                Label {
+                                                    text: String(diagnosticRow.modelData.source || "")
+                                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                    color: win.subtleText
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Label {
+                                        anchors.centerIn: parent
+                                        width: parent.width - 32
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                        visible: backend.diagnostics.length === 0 && !backend.diagnosticsRunning
+                                        text: backend.currentFile === ""
+                                              ? qsTr("Open a text file to check it for problems.")
+                                              : qsTr("No problems found in this file.")
+                                        color: win.mutedText
                                     }
                                 }
                             }
@@ -4172,6 +5953,18 @@ ApplicationWindow {
         }
     }
 
+    // Embedded terminal sessions for the bottom dock tabs.
+    TerminalSession {
+        id: terminalSession
+        onRunningChanged: if (!running && win.dockTab === 3 && error === "")
+            terminalInput.forceActiveFocus()
+    }
+    TerminalSession {
+        id: agentSession
+        onRunningChanged: if (!running && win.dockTab === 4 && error === "")
+            agentInput.forceActiveFocus()
+    }
+
     // Right-click menu for a file in the tree.
     AppMenu {
         id: fileMenu
@@ -4186,6 +5979,10 @@ ApplicationWindow {
         AppMenuItem {
             text: qsTr("Delete…")
             onTriggered: win.askDelete(win.fileMenuTarget)
+        }
+        AppMenuItem {
+            text: qsTr("File history")
+            onTriggered: win.openFileHistory(win.fileMenuTarget)
         }
         AppMenuSeparator {}
         AppMenuItem {
@@ -4249,7 +6046,7 @@ ApplicationWindow {
                             win.pendingAction = ""
                             win.pendingArg = ""
                             discardDialog.close()
-                            backend.openFile(target)
+                            win.discardAndOpenTab(target)
                         } else {
                             const action = win.pendingAction
                             const arg = win.pendingArg
@@ -4273,6 +6070,9 @@ ApplicationWindow {
                                 win.pendingAction = ""
                                 win.pendingArg = ""
                                 discardDialog.close()
+                                win.clearTabState(backend.currentFile)
+                                win.addOpenTab(target)
+                                win.tabSwitchTarget = ""
                                 backend.openFile(target)
                             } else {
                                 const action = win.pendingAction
@@ -4487,12 +6287,13 @@ ApplicationWindow {
         objectName: "branchDialog"
         anchors.centerIn: Overlay.overlay
         modal: true
-        implicitWidth: 480
+        implicitWidth: Math.min(560, win.width - 28)
+        implicitHeight: Math.min(640, win.height - 28)
         title: qsTr("Branches")
         closePolicy: Popup.CloseOnEscape
 
         contentItem: ColumnLayout {
-            spacing: 12
+            spacing: 10
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -4507,7 +6308,7 @@ ApplicationWindow {
             ListView {
                 id: branchList
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(240, Math.max(40, contentHeight))
+                Layout.preferredHeight: Math.min(180, Math.max(40, contentHeight))
                 clip: true
                 spacing: 2
                 model: backend.branches
@@ -4601,6 +6402,88 @@ ApplicationWindow {
                     }
                 }
             }
+            HDivider {}
+            Label {
+                text: qsTr("Compare branches")
+                font.bold: true
+                color: win.mutedText
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                AppField {
+                    id: compareBaseField
+                    objectName: "compareBaseField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Base branch")
+                    selectByMouse: true
+                    text: win.compareBase
+                    onTextChanged: win.compareBase = text
+                }
+                Label {
+                    text: "→"
+                    color: win.mutedText
+                }
+                AppField {
+                    id: compareHeadField
+                    objectName: "compareHeadField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Head branch")
+                    selectByMouse: true
+                    text: win.compareHead
+                    onTextChanged: win.compareHead = text
+                }
+                SecondaryButton {
+                    objectName: "compareBranchesRunButton"
+                    dense: true
+                    text: qsTr("Compare")
+                    enabled: win.compareBase.trim() !== "" && win.compareHead.trim() !== ""
+                             && win.compareBase.trim() !== win.compareHead.trim()
+                    onClicked: backend.compareBranches(win.compareBase.trim(), win.compareHead.trim())
+                }
+            }
+            Rectangle {
+                visible: String(backend.branchCompare.title || "") !== ""
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? 150 : 0
+                color: win.panelBackground
+                border.width: 1
+                border.color: win.borderColor
+                radius: Math.min(6, theme.radius)
+                clip: true
+
+                ScrollView {
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    clip: true
+
+                    TextArea {
+                        id: branchCompareText
+                        objectName: "branchCompareText"
+                        readOnly: true
+                        wrapMode: TextEdit.NoWrap
+                        selectByMouse: true
+                        font.family: "monospace"
+                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                        color: theme.foreground
+                        background: Rectangle { color: "transparent" }
+                        text: {
+                            var info = backend.branchCompare
+                            if (info.loading)
+                                return qsTr("Comparing…")
+                            if (String(info.error || "") !== "")
+                                return String(info.error)
+                            var parts = []
+                            if (String(info.commits || "") !== "")
+                                parts.push(String(info.commits))
+                            if (String(info.stat || "") !== "")
+                                parts.push(String(info.stat))
+                            return parts.length > 0 ? parts.join("\n\n") : qsTr("No differences between these branches.")
+                        }
+                    }
+                }
+            }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
@@ -4625,77 +6508,213 @@ ApplicationWindow {
         objectName: "settingsDialog"
         anchors.centerIn: Overlay.overlay
         modal: true
-        implicitWidth: 520
+        implicitWidth: Math.min(540, win.width - 28)
+        implicitHeight: Math.min(640, win.height - 28)
         title: qsTr("Settings")
         closePolicy: Popup.CloseOnEscape
 
         contentItem: ColumnLayout {
-            spacing: 14
+            spacing: 12
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Label {
-                text: qsTr("Repository path")
-                font.bold: true
-                color: theme.foreground
-            }
-            AppField {
-                id: settingsRepoField
-                objectName: "settingsRepoField"
+            ScrollView {
+                id: settingsScroll
                 Layout.fillWidth: true
-                placeholderText: qsTr("~/Projects/my-project")
-                selectByMouse: true
-                onAccepted: win.applySettings()
-                onTextChanged: win.settingsError = ""
-            }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: qsTr("The folder must contain a .git directory.")
-                color: win.mutedText
-            }
-            HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
-            Label {
-                text: qsTr("Editor font size")
-                font.bold: true
-                color: theme.foreground
-            }
-            RowLayout {
-                spacing: 8
+                Layout.fillHeight: true
+                clip: true
 
-                SecondaryButton {
-                    objectName: "fontSmallerButton"
-                    text: "−"
-                    Layout.preferredWidth: 34
-                    leftPadding: 0
-                    rightPadding: 0
-                    enabled: backend.editorFontDelta > -6
-                    focusPolicy: Qt.NoFocus
-                    onClicked: win.adjustFont(-1)
+                ColumnLayout {
+                    width: settingsScroll.availableWidth
+                    spacing: 12
+
+                    Label {
+                        text: qsTr("Repository path")
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    AppField {
+                        id: settingsRepoField
+                        objectName: "settingsRepoField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("~/Projects/my-project")
+                        selectByMouse: true
+                        onAccepted: win.applySettings()
+                        onTextChanged: win.settingsError = ""
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: qsTr("The folder must contain a .git directory.")
+                        color: win.mutedText
+                    }
+                    HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
+                    Label {
+                        text: qsTr("Editor")
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        spacing: 8
+
+                        SecondaryButton {
+                            objectName: "fontSmallerButton"
+                            text: "−"
+                            Layout.preferredWidth: 34
+                            leftPadding: 0
+                            rightPadding: 0
+                            enabled: backend.editorFontDelta > -6
+                            focusPolicy: Qt.NoFocus
+                            onClicked: win.adjustFont(-1)
+                        }
+                        Label {
+                            objectName: "fontSizeLabel"
+                            Layout.preferredWidth: 42
+                            horizontalAlignment: Text.AlignHCenter
+                            text: String(win.editorPixelSize)
+                            color: theme.foreground
+                        }
+                        SecondaryButton {
+                            objectName: "fontBiggerButton"
+                            text: "+"
+                            Layout.preferredWidth: 34
+                            leftPadding: 0
+                            rightPadding: 0
+                            enabled: backend.editorFontDelta < 20
+                            focusPolicy: Qt.NoFocus
+                            onClicked: win.adjustFont(1)
+                        }
+                        CompactButton {
+                            text: qsTr("Reset")
+                            enabled: backend.editorFontDelta !== 0
+                            onClicked: backend.setEditorFontDelta(0)
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    AppCheckBox {
+                        id: formatOnSaveBox
+                        objectName: "formatOnSaveCheckBox"
+                        text: qsTr("Format file on save")
+                        checked: backend.formatOnSave
+                        onToggled: backend.setFormatOnSave(checked)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: qsTr("Uses clang-format, prettier, black, rustfmt or gofmt when available.")
+                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                        color: win.subtleText
+                    }
+                    HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: qsTr("Keyboard shortcuts")
+                            font.bold: true
+                            color: theme.foreground
+                        }
+                        Item { Layout.fillWidth: true }
+                        CompactButton {
+                            objectName: "resetShortcutsButton"
+                            text: qsTr("Restore defaults")
+                            onClicked: backend.resetShortcuts()
+                        }
+                    }
+                    Repeater {
+                        model: win.shortcutRows()
+                        delegate: RowLayout {
+                            id: shortcutRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: shortcutRow.modelData.label
+                                elide: Text.ElideRight
+                                font.pixelSize: theme.textSize
+                                color: theme.foreground
+                            }
+                            AppField {
+                                objectName: "shortcutField_" + shortcutRow.modelData.key
+                                Layout.preferredWidth: 126
+                                implicitHeight: win.denseControlHeight
+                                placeholderText: shortcutRow.modelData.sequence
+                                selectByMouse: true
+                                text: shortcutRow.modelData.sequence
+                                onEditingFinished: {
+                                    if (text.trim() !== shortcutRow.modelData.sequence)
+                                        backend.setShortcut(shortcutRow.modelData.key, text)
+                                }
+                            }
+                        }
+                    }
+                    HDivider { Layout.topMargin: 2; Layout.bottomMargin: 2 }
+                    Label {
+                        text: qsTr("Updates")
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            objectName: "appVersionLabel"
+                            text: qsTr("Taller %1").arg(backend.appVersion())
+                            font.pixelSize: theme.textSize
+                            color: win.mutedText
+                        }
+                        Item { Layout.fillWidth: true }
+                        SecondaryButton {
+                            objectName: "checkUpdatesButton"
+                            dense: true
+                            text: backend.updateInfo.checking ? qsTr("Checking…")
+                                                              : qsTr("Check for updates")
+                            enabled: !backend.updateInfo.checking
+                            onClicked: backend.checkForUpdates(true)
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: !backend.updateInfo.checking
+                                  && String(backend.updateInfo.error || "") !== ""
+                        text: String(backend.updateInfo.error || "")
+                        color: win.dangerColor
+                        font.pixelSize: theme.textSize
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.updateInfo.checked === true
+                                  && String(backend.updateInfo.error || "") === ""
+                                  && backend.updateInfo.available === true
+                        text: qsTr("Version %1 is available.").arg(String(backend.updateInfo.latest || ""))
+                        color: win.successColor
+                        font.pixelSize: theme.textSize
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.updateInfo.checked === true
+                                  && String(backend.updateInfo.error || "") === ""
+                                  && !backend.updateInfo.available
+                        text: qsTr("You are using the latest version.")
+                        color: win.mutedText
+                        font.pixelSize: theme.textSize
+                    }
+                    CompactButton {
+                        objectName: "openReleaseButton"
+                        visible: backend.updateInfo.available === true
+                                 && String(backend.updateInfo.url || "") !== ""
+                        text: qsTr("Open release page")
+                        accentText: true
+                        onClicked: Qt.openUrlExternally(String(backend.updateInfo.url))
+                    }
                 }
-                Label {
-                    objectName: "fontSizeLabel"
-                    Layout.preferredWidth: 42
-                    horizontalAlignment: Text.AlignHCenter
-                    text: String(win.editorPixelSize)
-                    color: theme.foreground
-                }
-                SecondaryButton {
-                    objectName: "fontBiggerButton"
-                    text: "+"
-                    Layout.preferredWidth: 34
-                    leftPadding: 0
-                    rightPadding: 0
-                    enabled: backend.editorFontDelta < 20
-                    focusPolicy: Qt.NoFocus
-                    onClicked: win.adjustFont(1)
-                }
-                CompactButton {
-                    text: qsTr("Reset")
-                    enabled: backend.editorFontDelta !== 0
-                    onClicked: backend.setEditorFontDelta(0)
-                }
-                Item { Layout.fillWidth: true }
             }
             Label {
                 Layout.fillWidth: true
@@ -4727,12 +6746,13 @@ ApplicationWindow {
         objectName: "githubDialog"
         anchors.centerIn: Overlay.overlay
         modal: true
-        implicitWidth: 780
+        implicitWidth: Math.min(800, win.width - 28)
+        implicitHeight: Math.min(640, win.height - 28)
         title: qsTr("GitHub projects")
         closePolicy: Popup.CloseOnEscape
 
         contentItem: ColumnLayout {
-            spacing: 12
+            spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -4744,12 +6764,12 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 6
 
                 AppField {
                     id: githubUserField
                     objectName: "githubUserField"
-                    Layout.preferredWidth: 220
+                    Layout.preferredWidth: win.compactLayout ? 150 : 200
                     placeholderText: qsTr("GitHub user")
                     selectByMouse: true
                     onAccepted: win.connectGithub()
@@ -4770,6 +6790,14 @@ ApplicationWindow {
                     text: qsTr("Connect")
                     enabled: !backend.githubLoading && !backend.cloning
                     onClicked: win.connectGithub()
+                }
+                CompactButton {
+                    objectName: "githubDetectButton"
+                    text: qsTr("Detect token")
+                    outline: true
+                    onClicked: backend.detectGithubAuth()
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Use GITHUB_TOKEN, GH_TOKEN or gh auth token")
                 }
             }
             RowLayout {
@@ -4797,150 +6825,809 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 4
 
-                AppField {
-                    id: githubFilterField
-                    objectName: "githubFilterField"
-                    Layout.fillWidth: true
-                    placeholderText: qsTr("Filter projects by name, description or language")
-                    selectByMouse: true
-                    onTextChanged: win.githubFilter = text
+                CompactButton {
+                    objectName: "githubReposTabButton"
+                    dense: true
+                    text: qsTr("Repositories")
+                    accentText: win.githubTab === 0
+                    onClicked: win.githubTab = 0
                 }
+                CompactButton {
+                    objectName: "githubActivityTabButton"
+                    dense: true
+                    text: qsTr("Activity")
+                    accentText: win.githubTab === 1
+                    onClicked: {
+                        win.githubTab = 1
+                        backend.fetchGithubActivity()
+                    }
+                }
+                CompactButton {
+                    objectName: "githubPublishTabButton"
+                    dense: true
+                    text: qsTr("Publish")
+                    accentText: win.githubTab === 2
+                    onClicked: win.githubTab = 2
+                }
+                CompactButton {
+                    objectName: "githubSearchTabButton"
+                    dense: true
+                    text: qsTr("Search")
+                    accentText: win.githubTab === 3
+                    onClicked: win.githubTab = 3
+                }
+                Item { Layout.fillWidth: true }
                 Label {
-                    objectName: "githubCountLabel"
                     visible: backend.githubUser !== "" && !backend.githubLoading
                     text: qsTr("%Ln projects", "", backend.githubRepos.length)
                     color: win.mutedText
+                    font.pixelSize: Math.max(9, theme.textSize - 1)
                 }
             }
-            Rectangle {
+
+            StackLayout {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 360
-                color: win.panelBackground
-                border.width: 1
-                border.color: win.borderColor
-                radius: Math.min(6, theme.radius)
+                Layout.fillHeight: true
+                currentIndex: win.githubTab
 
-                ListView {
-                    id: githubList
-                    objectName: "githubList"
-                    anchors.fill: parent
-                    anchors.margins: 4
-                    clip: true
-                    spacing: 4
-                    model: win.githubRows
-                    ScrollBar.vertical: ScrollBar {}
+                // Repositories.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 6
 
-                    delegate: Rectangle {
-                        id: githubRow
-                        required property var modelData
-                        width: ListView.view.width
-                        height: Math.max(64, rowColumn.implicitHeight + 18)
-                        radius: Math.min(6, theme.radius)
-                        color: githubRowMouse.containsMouse ? win.hoverFill : "transparent"
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
 
-                        MouseArea {
-                            id: githubRowMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            acceptedButtons: Qt.NoButton
+                        AppField {
+                            id: githubFilterField
+                            objectName: "githubFilterField"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Filter projects by name, description or language")
+                            selectByMouse: true
+                            onTextChanged: win.githubFilter = text
                         }
-                        RowLayout {
+                        CompactButton {
+                            objectName: "githubSortButton"
+                            dense: true
+                            text: qsTr("Sort: %1").arg(win.githubSortLabel())
+                            onClicked: win.cycleGithubSort()
+                        }
+                        Label {
+                            objectName: "githubCountLabel"
+                            visible: backend.githubUser !== "" && !backend.githubLoading
+                            text: qsTr("%Ln projects", "", backend.githubRepos.length)
+                            color: win.mutedText
+                        }
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        AppCheckBox {
+                            objectName: "githubHideForksBox"
+                            text: qsTr("Hide forks")
+                            checked: win.githubHideForks
+                            onToggled: win.githubHideForks = checked
+                        }
+                        AppCheckBox {
+                            objectName: "githubHideArchivedBox"
+                            text: qsTr("Hide archived")
+                            checked: win.githubHideArchived
+                            onToggled: win.githubHideArchived = checked
+                        }
+                        AppCheckBox {
+                            objectName: "githubFavoritesOnlyBox"
+                            text: qsTr("Favorites only")
+                            checked: win.githubFavoritesOnly
+                            onToggled: win.githubFavoritesOnly = checked
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("Clone options")
+                            color: win.mutedText
+                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                        }
+                        AppField {
+                            id: cloneBranchField
+                            objectName: "cloneBranchField"
+                            Layout.preferredWidth: 150
+                            implicitHeight: win.denseControlHeight
+                            placeholderText: qsTr("Branch (default)")
+                            selectByMouse: true
+                            text: win.cloneBranch
+                            onTextChanged: win.cloneBranch = text
+                        }
+                        AppCheckBox {
+                            id: cloneShallowBox
+                            objectName: "cloneShallowBox"
+                            text: qsTr("Shallow clone")
+                            checked: win.cloneShallow
+                            onToggled: win.cloneShallow = checked
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    RowLayout {
+                        visible: backend.recentProjects.length > 0
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        Label {
+                            text: qsTr("Recent")
+                            color: win.mutedText
+                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                        }
+                        Repeater {
+                            model: backend.recentProjects.slice(0, win.compactLayout ? 3 : 5)
+                            delegate: CompactButton {
+                                id: recentProjectButton
+                                required property string modelData
+                                dense: true
+                                text: recentProjectButton.modelData.split("/").pop()
+                                onClicked: win.openRecentProject(recentProjectButton.modelData)
+                                ToolTip.visible: hovered
+                                ToolTip.text: recentProjectButton.modelData
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.minimumHeight: 180
+                        color: win.panelBackground
+                        border.width: 1
+                        border.color: win.borderColor
+                        radius: Math.min(6, theme.radius)
+
+                        ListView {
+                            id: githubList
+                            objectName: "githubList"
                             anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 8
-                            spacing: 10
+                            anchors.margins: 4
+                            clip: true
+                            spacing: 4
+                            model: win.githubRows
+                            ScrollBar.vertical: ScrollBar {}
 
-                            ColumnLayout {
-                                id: rowColumn
-                                Layout.fillWidth: true
-                                spacing: 3
+                            delegate: Rectangle {
+                                id: githubRow
+                                required property var modelData
+                                width: ListView.view.width
+                                height: Math.max(64, rowColumn.implicitHeight + 18)
+                                radius: Math.min(6, theme.radius)
+                                color: githubRowMouse.containsMouse ? win.hoverFill : "transparent"
 
+                                MouseArea {
+                                    id: githubRowMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    acceptedButtons: Qt.NoButton
+                                }
                                 RowLayout {
-                                    spacing: 6
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 10
+                                    anchors.rightMargin: 8
+                                    spacing: 8
 
-                                    Label {
-                                        text: githubRow.modelData.fullName
-                                        font.bold: true
-                                        font.pixelSize: theme.textSize + 1
-                                        color: theme.foreground
-                                        elide: Text.ElideRight
-                                        Layout.maximumWidth: 360
+                                    CompactButton {
+                                        objectName: "githubFavoriteButton"
+                                        dense: true
+                                        text: githubRow.modelData.favorite ? "★" : "☆"
+                                        accentText: githubRow.modelData.favorite
+                                        onClicked: backend.toggleFavorite(String(githubRow.modelData.fullName))
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: githubRow.modelData.favorite
+                                                      ? qsTr("Remove from favorites")
+                                                      : qsTr("Add to favorites")
                                     }
-                                    Label {
-                                        visible: githubRow.modelData.isPrivate
-                                        text: qsTr("Private")
-                                        font.pixelSize: Math.max(9, theme.textSize - 1)
-                                        color: win.warningColor
+                                    ColumnLayout {
+                                        id: rowColumn
+                                        Layout.fillWidth: true
+                                        spacing: 3
+
+                                        RowLayout {
+                                            spacing: 6
+
+                                            Label {
+                                                text: githubRow.modelData.fullName
+                                                font.bold: true
+                                                font.pixelSize: theme.textSize + 1
+                                                color: theme.foreground
+                                                elide: Text.ElideRight
+                                                Layout.maximumWidth: win.compactLayout ? 260 : 360
+                                            }
+                                            Label {
+                                                visible: githubRow.modelData.isPrivate
+                                                text: qsTr("Private")
+                                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                color: win.warningColor
+                                            }
+                                            Label {
+                                                visible: githubRow.modelData.isFork
+                                                text: qsTr("Fork")
+                                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                color: win.mutedText
+                                            }
+                                            Label {
+                                                visible: githubRow.modelData.isArchived
+                                                text: qsTr("Archived")
+                                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                color: win.mutedText
+                                            }
+                                            Label {
+                                                visible: githubRow.modelData.cloned
+                                                         && backend.localRepoDirty(String(githubRow.modelData.fullName))
+                                                text: qsTr("Local changes")
+                                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                                color: win.warningColor
+                                            }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: String(githubRow.modelData.description) !== ""
+                                            text: String(githubRow.modelData.description)
+                                            elide: Text.ElideRight
+                                            font.pixelSize: theme.textSize
+                                            color: win.mutedText
+                                        }
+                                        Label {
+                                            text: {
+                                                var parts = []
+                                                if (String(githubRow.modelData.language) !== "")
+                                                    parts.push(String(githubRow.modelData.language))
+                                                if (String(githubRow.modelData.updatedAt) !== "")
+                                                    parts.push(qsTr("Updated %1").arg(githubRow.modelData.updatedAt))
+                                                if (githubRow.modelData.cloned)
+                                                    parts.push(qsTr("Cloned"))
+                                                return parts.join(" · ")
+                                            }
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: win.subtleText
+                                        }
                                     }
-                                    Label {
-                                        visible: githubRow.modelData.isFork
-                                        text: qsTr("Fork")
-                                        font.pixelSize: Math.max(9, theme.textSize - 1)
-                                        color: win.mutedText
+                                    CompactButton {
+                                        text: qsTr("Open on GitHub")
+                                        onClicked: Qt.openUrlExternally(String(githubRow.modelData.htmlUrl))
                                     }
-                                    Label {
-                                        visible: githubRow.modelData.isArchived
-                                        text: qsTr("Archived")
-                                        font.pixelSize: Math.max(9, theme.textSize - 1)
-                                        color: win.mutedText
+                                    PrimaryButton {
+                                        objectName: "githubRepoButton"
+                                        text: githubRow.modelData.cloned ? qsTr("Open") : qsTr("Clone")
+                                        enabled: !backend.cloning && !backend.githubLoading
+                                        onClicked: win.openGithubProject(githubRow.modelData)
                                     }
                                 }
-                                Label {
+                            }
+                        }
+                        Label {
+                            objectName: "githubStatusLabel"
+                            anchors.centerIn: parent
+                            width: parent.width - 32
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            visible: backend.githubLoading || win.githubRows.length === 0
+                            text: backend.githubLoading
+                                  ? qsTr("Loading repositories…")
+                                  : (backend.githubError !== ""
+                                     ? backend.githubError
+                                     : (backend.githubUser === ""
+                                        ? qsTr("Enter a GitHub user and press Connect.")
+                                        : qsTr("No repositories found.")))
+                            color: backend.githubError !== "" && !backend.githubLoading
+                                   ? win.dangerColor : win.mutedText
+                        }
+                    }
+                    RowLayout {
+                        visible: backend.cloning || backend.cloningStage !== ""
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 8
+                            radius: 4
+                            color: win.softBorder
+
+                            Rectangle {
+                                width: parent.width * Math.max(0, Math.min(1, backend.cloningProgress))
+                                height: parent.height
+                                radius: 4
+                                color: theme.accent
+                            }
+                        }
+                        Label {
+                            objectName: "githubCloneStageLabel"
+                            text: backend.cloningStage !== ""
+                                  ? backend.cloningStage
+                                  : qsTr("Cloning %1…").arg(backend.cloningRepo)
+                            color: theme.accent
+                            elide: Text.ElideRight
+                            font.pixelSize: theme.textSize
+                        }
+                        CompactButton {
+                            objectName: "cancelCloneButton"
+                            visible: backend.cloning
+                            dense: true
+                            dangerText: true
+                            text: qsTr("Cancel")
+                            onClicked: backend.cancelClone()
+                        }
+                        CompactButton {
+                            objectName: "retryCloneButton"
+                            visible: !backend.cloning && backend.githubError !== ""
+                            dense: true
+                            text: qsTr("Retry")
+                            onClicked: backend.retryClone()
+                        }
+                    }
+                    Label {
+                        visible: backend.githubError !== "" && win.githubRows.length > 0
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: backend.githubError
+                        color: win.dangerColor
+                        font.pixelSize: theme.textSize
+                    }
+                }
+
+                // Activity: notifications, issues, pull requests and Actions.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: qsTr("GitHub activity")
+                            font.bold: true
+                            color: theme.foreground
+                        }
+                        Item { Layout.fillWidth: true }
+                        CompactButton {
+                            objectName: "githubActivityRefreshButton"
+                            dense: true
+                            text: qsTr("Refresh")
+                            onClicked: backend.fetchGithubActivity()
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: backend.githubActivity.loading === true
+                        text: qsTr("Loading activity…")
+                        color: win.mutedText
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.githubActivity.loading !== true
+                                 && String(backend.githubActivity.error || "") !== ""
+                        text: String(backend.githubActivity.error || "")
+                        color: win.dangerColor
+                    }
+                    ScrollView {
+                        id: activityScroll
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+
+                        ColumnLayout {
+                            width: activityScroll.availableWidth
+                            spacing: 8
+
+                            Label {
+                                text: qsTr("Notifications")
+                                font.bold: true
+                                color: win.mutedText
+                            }
+                            Repeater {
+                                model: backend.githubActivity.notifications || []
+                                delegate: Rectangle {
+                                    id: notificationRow
+                                    required property var modelData
                                     Layout.fillWidth: true
-                                    visible: String(githubRow.modelData.description) !== ""
-                                    text: String(githubRow.modelData.description)
-                                    elide: Text.ElideRight
-                                    font.pixelSize: theme.textSize
-                                    color: win.mutedText
-                                }
-                                Label {
-                                    text: {
-                                        var parts = []
-                                        if (String(githubRow.modelData.language) !== "")
-                                            parts.push(String(githubRow.modelData.language))
-                                        if (String(githubRow.modelData.updatedAt) !== "")
-                                            parts.push(qsTr("Updated %1").arg(githubRow.modelData.updatedAt))
-                                        if (githubRow.modelData.cloned)
-                                            parts.push(qsTr("Cloned"))
-                                        return parts.join(" · ")
+                                    implicitHeight: Math.max(28, theme.textSize + 16)
+                                    color: "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: String(notificationRow.modelData.type)
+                                                  + " · " + String(notificationRow.modelData.title)
+                                            font.pixelSize: theme.textSize
+                                            color: theme.foreground
+                                        }
+                                        Label {
+                                            text: String(notificationRow.modelData.repo)
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: win.subtleText
+                                        }
+                                        CompactButton {
+                                            dense: true
+                                            text: qsTr("Open")
+                                            onClicked: Qt.openUrlExternally(
+                                                           String(notificationRow.modelData.url))
+                                        }
                                     }
-                                    font.pixelSize: Math.max(9, theme.textSize - 1)
-                                    color: win.subtleText
                                 }
                             }
-                            CompactButton {
-                                text: qsTr("Open on GitHub")
-                                onClicked: Qt.openUrlExternally(String(githubRow.modelData.htmlUrl))
+                            Label {
+                                visible: (backend.githubActivity.notifications || []).length === 0
+                                text: qsTr("No notifications")
+                                color: win.subtleText
+                                font.pixelSize: theme.textSize
                             }
-                            PrimaryButton {
-                                objectName: "githubRepoButton"
-                                text: githubRow.modelData.cloned ? qsTr("Open") : qsTr("Clone")
-                                enabled: !backend.cloning && !backend.githubLoading
-                                onClicked: win.openGithubProject(githubRow.modelData)
+                            HDivider {}
+                            Label {
+                                text: qsTr("Open issues")
+                                font.bold: true
+                                color: win.mutedText
+                            }
+                            Repeater {
+                                model: backend.githubActivity.issues || []
+                                delegate: Rectangle {
+                                    id: issueRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: Math.max(28, theme.textSize + 16)
+                                    color: "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: "#" + String(issueRow.modelData.number)
+                                                  + " " + String(issueRow.modelData.title)
+                                            font.pixelSize: theme.textSize
+                                            color: theme.foreground
+                                        }
+                                        Label {
+                                            text: String(issueRow.modelData.repo)
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: win.subtleText
+                                        }
+                                        CompactButton {
+                                            dense: true
+                                            text: qsTr("Open")
+                                            onClicked: Qt.openUrlExternally(String(issueRow.modelData.url))
+                                        }
+                                    }
+                                }
+                            }
+                            Label {
+                                visible: (backend.githubActivity.issues || []).length === 0
+                                text: qsTr("No open issues")
+                                color: win.subtleText
+                                font.pixelSize: theme.textSize
+                            }
+                            HDivider {}
+                            Label {
+                                text: qsTr("Open pull requests")
+                                font.bold: true
+                                color: win.mutedText
+                            }
+                            Repeater {
+                                model: backend.githubActivity.pulls || []
+                                delegate: Rectangle {
+                                    id: pullRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: Math.max(28, theme.textSize + 16)
+                                    color: "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: "#" + String(pullRow.modelData.number)
+                                                  + " " + String(pullRow.modelData.title)
+                                            font.pixelSize: theme.textSize
+                                            color: theme.foreground
+                                        }
+                                        Label {
+                                            text: String(pullRow.modelData.repo)
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: win.subtleText
+                                        }
+                                        CompactButton {
+                                            dense: true
+                                            text: qsTr("Open")
+                                            onClicked: Qt.openUrlExternally(String(pullRow.modelData.url))
+                                        }
+                                    }
+                                }
+                            }
+                            Label {
+                                visible: (backend.githubActivity.pulls || []).length === 0
+                                text: qsTr("No open pull requests")
+                                color: win.subtleText
+                                font.pixelSize: theme.textSize
+                            }
+                            HDivider {}
+                            Label {
+                                text: qsTr("Actions")
+                                font.bold: true
+                                color: win.mutedText
+                            }
+                            Repeater {
+                                model: backend.githubActivity.actions || []
+                                delegate: Rectangle {
+                                    id: actionRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: Math.max(28, theme.textSize + 16)
+                                    color: "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: String(actionRow.modelData.name)
+                                                  + " · " + String(actionRow.modelData.title)
+                                            font.pixelSize: theme.textSize
+                                            color: theme.foreground
+                                        }
+                                        Label {
+                                            text: String(actionRow.modelData.status)
+                                                  + (String(actionRow.modelData.conclusion || "") !== ""
+                                                     ? " · " + String(actionRow.modelData.conclusion) : "")
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: String(actionRow.modelData.conclusion) === "success"
+                                                   ? win.successColor
+                                                   : (String(actionRow.modelData.conclusion) === "failure"
+                                                      ? win.dangerColor : win.subtleText)
+                                        }
+                                        CompactButton {
+                                            dense: true
+                                            text: qsTr("Open")
+                                            onClicked: Qt.openUrlExternally(String(actionRow.modelData.url))
+                                        }
+                                    }
+                                }
+                            }
+                            Label {
+                                visible: (backend.githubActivity.actions || []).length === 0
+                                text: qsTr("No workflow runs")
+                                color: win.subtleText
+                                font.pixelSize: theme.textSize
                             }
                         }
                     }
                 }
-                Label {
-                    objectName: "githubStatusLabel"
-                    anchors.centerIn: parent
-                    width: parent.width - 32
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    visible: backend.githubLoading || win.githubRows.length === 0
-                    text: backend.githubLoading
-                          ? qsTr("Loading repositories…")
-                          : (backend.githubError !== ""
-                             ? backend.githubError
-                             : (backend.githubUser === ""
-                                ? qsTr("Enter a GitHub user and press Connect.")
-                                : qsTr("No repositories found.")))
-                    color: backend.githubError !== "" && !backend.githubLoading
-                           ? win.dangerColor : win.mutedText
+
+                // Publish the local repository to GitHub.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 10
+
+                    Label {
+                        text: qsTr("Publish the open repository to GitHub")
+                        font.bold: true
+                        color: theme.foreground
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: backend.repoValid
+                              ? qsTr("Taller will create %1 on your account, add origin and push the current branch.").arg(backend.repoName)
+                              : qsTr("Open a git repository to publish it.")
+                        color: win.mutedText
+                    }
+                    AppField {
+                        id: publishDescriptionField
+                        objectName: "publishDescriptionField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Description (optional)")
+                        selectByMouse: true
+                        text: win.publishDescription
+                        onTextChanged: win.publishDescription = text
+                    }
+                    AppCheckBox {
+                        id: publishPrivateBox
+                        objectName: "publishPrivateBox"
+                        text: qsTr("Private repository")
+                        checked: win.publishPrivate
+                        onToggled: win.publishPrivate = checked
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        PrimaryButton {
+                            objectName: "publishButton"
+                            text: backend.publishing ? qsTr("Publishing…") : qsTr("Publish to GitHub")
+                            enabled: backend.repoValid && !backend.publishing
+                                     && backend.githubTokenSaved
+                            onClicked: backend.publishRepository(win.publishDescription,
+                                                                 win.publishPrivate)
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: qsTr("A saved token is required to publish.")
+                            visible: !backend.githubTokenSaved
+                            color: win.mutedText
+                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                        }
+                    }
+                    Label {
+                        objectName: "publishStatusLabel"
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.publishStatus !== ""
+                        text: backend.publishStatus
+                        color: theme.accent
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.githubError !== "" && win.githubTab === 2
+                        text: backend.githubError
+                        color: win.dangerColor
+                    }
+                    Item { Layout.fillHeight: true }
+                }
+
+                // Cross-repository search on GitHub.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        AppField {
+                            id: githubSearchField
+                            objectName: "githubSearchField"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Search repositories on GitHub")
+                            selectByMouse: true
+                            onTextChanged: win.githubSearchQuery = text
+                            onAccepted: win.runGithubSearch()
+                        }
+                        SecondaryButton {
+                            objectName: "githubSearchButton"
+                            dense: true
+                            text: qsTr("Search")
+                            enabled: githubSearchField.text.trim() !== ""
+                                     && backend.githubActivity.searchLoading !== true
+                            onClicked: win.runGithubSearch()
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: backend.githubActivity.searchLoading === true
+                        text: qsTr("Searching…")
+                        color: win.mutedText
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: String(backend.githubActivity.searchError || "") !== ""
+                        text: String(backend.githubActivity.searchError || "")
+                        color: win.dangerColor
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        color: win.panelBackground
+                        border.width: 1
+                        border.color: win.borderColor
+                        radius: Math.min(6, theme.radius)
+                        clip: true
+
+                        ListView {
+                            id: githubSearchList
+                            objectName: "githubSearchList"
+                            anchors.fill: parent
+                            anchors.margins: 4
+                            clip: true
+                            spacing: 4
+                            model: backend.githubActivity.searchResults || []
+                            ScrollBar.vertical: ScrollBar {}
+
+                            delegate: Rectangle {
+                                id: searchRepoRow
+                                required property var modelData
+                                width: ListView.view.width
+                                height: Math.max(54, searchRepoColumn.implicitHeight + 14)
+                                radius: Math.min(6, theme.radius)
+                                color: "transparent"
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 6
+                                    spacing: 8
+
+                                    CompactButton {
+                                        dense: true
+                                        text: searchRepoRow.modelData.favorite ? "★" : "☆"
+                                        accentText: searchRepoRow.modelData.favorite
+                                        onClicked: backend.toggleFavorite(
+                                                       String(searchRepoRow.modelData.fullName))
+                                    }
+                                    ColumnLayout {
+                                        id: searchRepoColumn
+                                        Layout.fillWidth: true
+                                        spacing: 2
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: String(searchRepoRow.modelData.fullName)
+                                            elide: Text.ElideRight
+                                            font.bold: true
+                                            color: theme.foreground
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: String(searchRepoRow.modelData.description) !== ""
+                                            text: String(searchRepoRow.modelData.description)
+                                            elide: Text.ElideRight
+                                            font.pixelSize: Math.max(9, theme.textSize - 1)
+                                            color: win.mutedText
+                                        }
+                                    }
+                                    Label {
+                                        text: String(searchRepoRow.modelData.language || "")
+                                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                                        color: win.subtleText
+                                    }
+                                    CompactButton {
+                                        dense: true
+                                        text: qsTr("Open on GitHub")
+                                        onClicked: Qt.openUrlExternally(
+                                                       String(searchRepoRow.modelData.htmlUrl))
+                                    }
+                                    PrimaryButton {
+                                        text: searchRepoRow.modelData.cloned ? qsTr("Open")
+                                                                             : qsTr("Clone")
+                                        enabled: !backend.cloning && !backend.githubLoading
+                                        onClicked: win.openGithubProject(searchRepoRow.modelData)
+                                    }
+                                }
+                            }
+                        }
+                        Label {
+                            anchors.centerIn: parent
+                            width: parent.width - 32
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            visible: backend.githubActivity.searchLoading !== true
+                                     && String(backend.githubActivity.searchError || "") === ""
+                                     && (backend.githubActivity.searchResults || []).length === 0
+                            text: qsTr("Search GitHub for public repositories.")
+                            color: win.mutedText
+                        }
+                    }
                 }
             }
+
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
@@ -4952,13 +7639,6 @@ ApplicationWindow {
                     color: theme.accent
                     elide: Text.ElideRight
                     Layout.fillWidth: true
-                }
-                Label {
-                    visible: backend.githubError !== "" && win.githubRows.length > 0
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    text: backend.githubError
-                    color: win.dangerColor
                 }
                 Item { Layout.fillWidth: true }
                 SecondaryButton {
@@ -5097,15 +7777,15 @@ ApplicationWindow {
                     win.updateQuickOpen()
                 }
                 onAccepted: win.openQuickOpenSelection()
-                Keys.onDownPressed: {
+                Keys.onDownPressed: function (event) {
                     win.moveQuickOpen(1)
                     event.accepted = true
                 }
-                Keys.onUpPressed: {
+                Keys.onUpPressed: function (event) {
                     win.moveQuickOpen(-1)
                     event.accepted = true
                 }
-                Keys.onEscapePressed: {
+                Keys.onEscapePressed: function (event) {
                     quickOpenPalette.close()
                     event.accepted = true
                 }
@@ -5226,7 +7906,7 @@ ApplicationWindow {
                         repoSearchTimer.stop()
                         win.runRepoSearch()
                     }
-                    Keys.onEscapePressed: {
+                    Keys.onEscapePressed: function (event) {
                         repoSearchDialog.close()
                         event.accepted = true
                     }
@@ -5236,6 +7916,25 @@ ApplicationWindow {
                     objectName: "repoMatchCaseBox"
                     text: qsTr("Match case")
                     onToggled: if (repoSearchField.text.length > 0) win.runRepoSearch()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppField {
+                    id: repoReplaceField
+                    objectName: "repoReplaceField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Replace with")
+                    selectByMouse: true
+                }
+                SecondaryButton {
+                    objectName: "repoReplaceButton"
+                    dense: true
+                    text: qsTr("Replace all in repository")
+                    enabled: repoSearchField.text.length > 0 && !backend.searchRunning
+                    onClicked: win.replaceAllInRepository()
                 }
             }
             Label {
@@ -5337,13 +8036,13 @@ ApplicationWindow {
         objectName: "conflictDialog"
         anchors.centerIn: Overlay.overlay
         modal: true
-        implicitWidth: 760
-        implicitHeight: 560
+        implicitWidth: Math.min(860, win.width - 28)
+        implicitHeight: Math.min(600, win.height - 28)
         title: qsTr("Resolve conflict: %1").arg(win.conflictTarget)
         closePolicy: Popup.CloseOnEscape
 
         contentItem: ColumnLayout {
-            spacing: 12
+            spacing: 10
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
@@ -5353,9 +8052,76 @@ ApplicationWindow {
                 text: qsTr("Choose which side to keep. You can continue the merge from the Changes tab once every conflict is resolved.")
                 color: win.mutedText
             }
+            RowLayout {
+                visible: backend.conflictSides.path === win.conflictTarget
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 8
+
+                Repeater {
+                    model: [
+                        { title: qsTr("Mine"), key: "ours" },
+                        { title: qsTr("Base"), key: "base" },
+                        { title: qsTr("Theirs"), key: "theirs" }
+                    ]
+                    delegate: ColumnLayout {
+                        id: conflictSidePane
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        spacing: 4
+
+                        Label {
+                            text: conflictSidePane.modelData.title
+                            font.bold: true
+                            font.pixelSize: theme.textSize
+                            color: win.mutedText
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            color: win.panelBackground
+                            border.width: 1
+                            border.color: win.borderColor
+                            radius: Math.min(6, theme.radius)
+                            clip: true
+
+                            ScrollView {
+                                anchors.fill: parent
+                                clip: true
+
+                                TextArea {
+                                    objectName: "conflictSide_" + conflictSidePane.modelData.key
+                                    readOnly: true
+                                    wrapMode: TextEdit.NoWrap
+                                    selectByMouse: true
+                                    text: String(backend.conflictSides[conflictSidePane.modelData.key] || "")
+                                    font.family: "monospace"
+                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                    color: theme.foreground
+                                    selectionColor: theme.accent
+                                    selectedTextColor: theme.accentForeground
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    topPadding: 6
+                                    bottomPadding: 6
+                                    background: Rectangle { color: "transparent" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("File with conflict markers")
+                font.pixelSize: Math.max(9, theme.textSize - 1)
+                color: win.subtleText
+            }
             ScrollView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.preferredHeight: 140
                 clip: true
 
                 TextArea {
@@ -5498,6 +8264,630 @@ ApplicationWindow {
                         backend.amendCommit(amendField.text)
                         amendDialog.close()
                     }
+                }
+            }
+        }
+    }
+
+    // Command palette: every action in one searchable list (Ctrl+Shift+P).
+    AppDialog {
+        id: commandPalette
+        objectName: "commandPalette"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: Math.min(580, win.width - 32)
+        implicitHeight: Math.min(460, win.height - 60)
+        padding: 14
+        closePolicy: Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: 8
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            AppField {
+                id: paletteField
+                objectName: "paletteField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Type a command…")
+                selectByMouse: true
+                font.pixelSize: theme.textSize + 1
+                onTextChanged: {
+                    win.paletteIndex = 0
+                    win.updatePalette()
+                }
+                onAccepted: win.runPaletteSelection()
+                Keys.onDownPressed: function (event) {
+                    win.movePalette(1)
+                    event.accepted = true
+                }
+                Keys.onUpPressed: function (event) {
+                    win.movePalette(-1)
+                    event.accepted = true
+                }
+                Keys.onEscapePressed: function (event) {
+                    commandPalette.close()
+                    event.accepted = true
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: win.panelBackground
+                border.width: 1
+                border.color: win.borderColor
+                radius: Math.min(6, theme.radius)
+                clip: true
+
+                ListView {
+                    id: paletteList
+                    objectName: "paletteList"
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    clip: true
+                    spacing: 1
+                    model: win.paletteRows
+                    currentIndex: win.paletteIndex
+                    highlightFollowsCurrentItem: true
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Rectangle {
+                        id: paletteRow
+                        required property var modelData
+                        required property int index
+                        readonly property bool selected: paletteRow.index === win.paletteIndex
+                        width: ListView.view.width
+                        height: Math.max(32, theme.textSize + 18)
+                        radius: Math.min(6, theme.radius)
+                        color: paletteRow.selected ? win.selectedRowFill
+                               : (paletteMouse.containsMouse ? win.hoverFill : "transparent")
+
+                        MouseArea {
+                            id: paletteMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: {
+                                win.paletteIndex = paletteRow.index
+                                win.runPaletteSelection()
+                            }
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 10
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: String(paletteRow.modelData.label)
+                                elide: Text.ElideRight
+                                font.pixelSize: theme.textSize
+                                font.bold: paletteRow.selected
+                                color: paletteRow.selected ? theme.accent : theme.foreground
+                            }
+                            Label {
+                                visible: String(paletteRow.modelData.hint || "") !== ""
+                                text: String(paletteRow.modelData.hint || "")
+                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                color: win.subtleText
+                            }
+                        }
+                    }
+                }
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    visible: win.paletteRows.length === 0
+                    text: qsTr("No matching commands")
+                    horizontalAlignment: Text.AlignHCenter
+                    color: win.mutedText
+                }
+            }
+        }
+    }
+
+    // Go to a specific line in the active editor (Ctrl+G).
+    AppDialog {
+        id: goToLineDialog
+        objectName: "goToLineDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: Math.min(360, win.width - 32)
+        title: qsTr("Go to line")
+        closePolicy: Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            AppField {
+                id: goToLineField
+                objectName: "goToLineField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Line number")
+                selectByMouse: true
+                validator: IntValidator { bottom: 1; top: 1000000 }
+                onAccepted: win.confirmGoToLine()
+                onTextChanged: win.goToLineError = ""
+                Keys.onEscapePressed: goToLineDialog.close()
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: win.goToLineError !== ""
+                wrapMode: Text.Wrap
+                text: win.goToLineError
+                color: win.dangerColor
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                SecondaryButton {
+                    text: qsTr("Cancel")
+                    onClicked: goToLineDialog.close()
+                }
+                PrimaryButton {
+                    objectName: "goToLineButton"
+                    text: qsTr("Go")
+                    onClicked: win.confirmGoToLine()
+                }
+            }
+        }
+    }
+
+    // New project wizard with the starter templates.
+    AppDialog {
+        id: projectWizard
+        objectName: "projectWizard"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: Math.min(560, win.width - 32)
+        title: qsTr("New project")
+        closePolicy: Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                text: qsTr("Project name")
+                font.bold: true
+                color: theme.foreground
+            }
+            AppField {
+                id: projectNameField
+                objectName: "projectNameField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("my-project")
+                selectByMouse: true
+                text: win.projectName
+                onTextChanged: {
+                    win.projectName = text
+                    win.projectError = ""
+                }
+                onAccepted: win.confirmProjectWizard()
+            }
+            Label {
+                text: qsTr("Parent folder")
+                font.bold: true
+                color: theme.foreground
+            }
+            AppField {
+                id: projectParentField
+                objectName: "projectParentField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("~/Projects")
+                selectByMouse: true
+                text: win.projectParent
+                onTextChanged: win.projectParent = text
+                onAccepted: win.confirmProjectWizard()
+            }
+            Label {
+                text: qsTr("Template")
+                font.bold: true
+                color: theme.foreground
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Repeater {
+                    model: backend.projectTemplates()
+                    delegate: CompactButton {
+                        id: templateButton
+                        objectName: "projectTemplateButton"
+                        required property string modelData
+                        dense: true
+                        outline: true
+                        text: win.templateLabel(templateButton.modelData)
+                        accentText: win.projectTemplate === templateButton.modelData
+                        onClicked: win.projectTemplate = templateButton.modelData
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: win.projectError !== ""
+                wrapMode: Text.Wrap
+                text: win.projectError
+                color: win.dangerColor
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+
+                SecondaryButton {
+                    text: qsTr("Cancel")
+                    onClicked: projectWizard.close()
+                }
+                PrimaryButton {
+                    objectName: "projectCreateButton"
+                    text: qsTr("Create project")
+                    enabled: win.projectName.trim() !== ""
+                    onClicked: win.confirmProjectWizard()
+                }
+            }
+        }
+    }
+
+    // Stashes, remotes and tags in one compact dialog.
+    AppDialog {
+        id: gitExtrasDialog
+        objectName: "gitExtrasDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: Math.min(700, win.width - 32)
+        implicitHeight: Math.min(620, win.height - 40)
+        title: qsTr("Stashes, remotes and tags")
+        closePolicy: Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            ScrollView {
+                id: gitExtrasScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+
+                ColumnLayout {
+                    width: gitExtrasScroll.availableWidth
+                    spacing: 14
+
+                    Label {
+                        text: qsTr("Stashes")
+                        font.bold: true
+                        font.pixelSize: theme.textSize + 1
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        AppField {
+                            id: stashMessageField
+                            objectName: "stashMessageField"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Stash message (optional)")
+                            selectByMouse: true
+                            text: win.stashMessage
+                            onTextChanged: win.stashMessage = text
+                        }
+                        SecondaryButton {
+                            objectName: "stashSaveButton"
+                            dense: true
+                            text: qsTr("Stash changes")
+                            enabled: !backend.busy && backend.changes.length > 0
+                            onClicked: {
+                                backend.stashSave(stashMessageField.text)
+                                stashMessageField.text = ""
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: backend.stashes
+                        delegate: RowLayout {
+                            id: stashRow
+                            required property string modelData
+                            required property int index
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: stashRow.modelData
+                                elide: Text.ElideRight
+                                font.pixelSize: theme.textSize
+                                color: theme.foreground
+                            }
+                            CompactButton {
+                                objectName: "stashPopButton"
+                                dense: true
+                                text: qsTr("Restore")
+                                enabled: !backend.busy
+                                onClicked: backend.stashPop(stashRow.index)
+                            }
+                            CompactButton {
+                                objectName: "stashDropButton"
+                                dense: true
+                                dangerText: true
+                                text: qsTr("Drop")
+                                enabled: !backend.busy
+                                onClicked: backend.stashDrop(stashRow.index)
+                            }
+                        }
+                    }
+                    Label {
+                        visible: backend.stashes.length === 0
+                        text: qsTr("No stashes")
+                        color: win.mutedText
+                        font.pixelSize: theme.textSize
+                    }
+                    HDivider {}
+
+                    Label {
+                        text: qsTr("Remotes")
+                        font.bold: true
+                        font.pixelSize: theme.textSize + 1
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        AppField {
+                            id: remoteNameField
+                            objectName: "remoteNameField"
+                            Layout.preferredWidth: 130
+                            placeholderText: qsTr("Name (origin)")
+                            selectByMouse: true
+                            text: win.newRemoteName
+                            onTextChanged: win.newRemoteName = text
+                        }
+                        AppField {
+                            id: remoteUrlField
+                            objectName: "remoteUrlField"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("URL or path")
+                            selectByMouse: true
+                            text: win.newRemoteUrl
+                            onTextChanged: win.newRemoteUrl = text
+                        }
+                        SecondaryButton {
+                            objectName: "remoteAddButton"
+                            dense: true
+                            text: qsTr("Add")
+                            enabled: remoteNameField.text.trim() !== ""
+                                     && remoteUrlField.text.trim() !== ""
+                            onClicked: {
+                                backend.addRemote(remoteNameField.text, remoteUrlField.text)
+                                remoteNameField.text = ""
+                                remoteUrlField.text = ""
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: backend.remotes
+                        delegate: RowLayout {
+                            id: remoteRow
+                            required property string modelData
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: remoteRow.modelData
+                                elide: Text.ElideMiddle
+                                font.family: "monospace"
+                                font.pixelSize: theme.textSize
+                                color: theme.foreground
+                            }
+                            CompactButton {
+                                objectName: "remoteRemoveButton"
+                                dense: true
+                                dangerText: true
+                                text: qsTr("Remove")
+                                enabled: !backend.busy
+                                onClicked: backend.removeRemote(remoteRow.modelData)
+                            }
+                        }
+                    }
+                    Label {
+                        visible: backend.remotes.length === 0
+                        text: qsTr("No remotes")
+                        color: win.mutedText
+                        font.pixelSize: theme.textSize
+                    }
+                    HDivider {}
+
+                    Label {
+                        text: qsTr("Tags")
+                        font.bold: true
+                        font.pixelSize: theme.textSize + 1
+                        color: theme.foreground
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        AppField {
+                            id: tagNameField
+                            objectName: "tagNameField"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Tag name (v1.0.0)")
+                            selectByMouse: true
+                            text: win.newTagName
+                            onTextChanged: win.newTagName = text
+                            onAccepted: if (text.trim() !== "") backend.createTag(text)
+                        }
+                        SecondaryButton {
+                            objectName: "tagCreateButton"
+                            dense: true
+                            text: qsTr("Create tag")
+                            enabled: tagNameField.text.trim() !== ""
+                            onClicked: {
+                                backend.createTag(tagNameField.text)
+                                tagNameField.text = ""
+                            }
+                        }
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Repeater {
+                            model: backend.tags
+                            delegate: RowLayout {
+                                id: tagRow
+                                required property string modelData
+                                spacing: 2
+
+                                Label {
+                                    text: tagRow.modelData
+                                    font.family: "monospace"
+                                    font.pixelSize: theme.textSize
+                                    color: theme.foreground
+                                }
+                                CompactButton {
+                                    objectName: "tagDeleteButton"
+                                    dense: true
+                                    dangerText: true
+                                    text: qsTr("Delete")
+                                    enabled: !backend.busy
+                                    onClicked: backend.deleteTag(tagRow.modelData)
+                                }
+                            }
+                        }
+                    }
+                    Label {
+                        visible: backend.tags.length === 0
+                        text: qsTr("No tags")
+                        color: win.mutedText
+                        font.pixelSize: theme.textSize
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                SecondaryButton {
+                    text: qsTr("Close")
+                    onClicked: gitExtrasDialog.close()
+                }
+            }
+        }
+    }
+
+    // Per-file commit history and diffs.
+    AppDialog {
+        id: fileHistoryDialog
+        objectName: "fileHistoryDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        implicitWidth: Math.min(640, win.width - 32)
+        implicitHeight: Math.min(500, win.height - 60)
+        title: qsTr("File history: %1").arg(win.fileHistoryTarget)
+        closePolicy: Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: win.panelBackground
+                border.width: 1
+                border.color: win.borderColor
+                radius: Math.min(6, theme.radius)
+                clip: true
+
+                ListView {
+                    id: fileHistoryList
+                    objectName: "fileHistoryList"
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    clip: true
+                    spacing: 2
+                    model: backend.fileHistory
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Rectangle {
+                        id: fileHistoryRow
+                        required property var modelData
+                        width: ListView.view.width
+                        height: Math.max(44, theme.textSize * 2 + 16)
+                        radius: Math.min(6, theme.radius)
+                        color: historyMouse.containsMouse ? win.hoverFill : "transparent"
+
+                        MouseArea {
+                            id: historyMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: win.showCommitFromHistory(String(fileHistoryRow.modelData.hash))
+                        }
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 1
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Label {
+                                    text: String(fileHistoryRow.modelData.hash)
+                                    font.family: "monospace"
+                                    font.pixelSize: theme.textSize
+                                    color: theme.accent
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: String(fileHistoryRow.modelData.subject)
+                                    elide: Text.ElideRight
+                                    font.pixelSize: theme.textSize
+                                    color: theme.foreground
+                                }
+                                Label {
+                                    text: String(fileHistoryRow.modelData.date)
+                                    font.pixelSize: Math.max(9, theme.textSize - 1)
+                                    color: win.mutedText
+                                }
+                            }
+                            Label {
+                                text: String(fileHistoryRow.modelData.author)
+                                font.pixelSize: Math.max(9, theme.textSize - 1)
+                                color: win.subtleText
+                            }
+                        }
+                    }
+                }
+                Label {
+                    anchors.centerIn: parent
+                    width: parent.width - 32
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    visible: backend.fileHistory.length === 0
+                    text: qsTr("No commits touch this file yet.")
+                    color: win.mutedText
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                SecondaryButton {
+                    text: qsTr("Close")
+                    onClicked: fileHistoryDialog.close()
                 }
             }
         }

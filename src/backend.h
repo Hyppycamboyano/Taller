@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QSettings>
 #include <QStringList>
 #include <QTimer>
@@ -13,6 +15,8 @@
 #include <memory>
 
 class QEventLoopLocker;
+class QJsonArray;
+class QJsonObject;
 class QNetworkAccessManager;
 class QTemporaryDir;
 
@@ -73,6 +77,30 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList recentFiles READ recentFiles NOTIFY recentFilesChanged)
     Q_PROPERTY(int editorFontDelta READ editorFontDelta WRITE setEditorFontDelta NOTIFY editorFontChanged)
     Q_PROPERTY(QVariantMap savedUi READ savedUi CONSTANT)
+    Q_PROPERTY(bool formatOnSave READ formatOnSave NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap shortcuts READ shortcuts NOTIFY shortcutsChanged)
+    Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
+    Q_PROPERTY(QVariantList diagnostics READ diagnostics NOTIFY diagnosticsChanged)
+    Q_PROPERTY(bool diagnosticsRunning READ diagnosticsRunning NOTIFY diagnosticsChanged)
+    Q_PROPERTY(QStringList stashes READ stashes NOTIFY gitExtrasChanged)
+    Q_PROPERTY(QStringList remotes READ remotes NOTIFY gitExtrasChanged)
+    Q_PROPERTY(QStringList tags READ tags NOTIFY gitExtrasChanged)
+    Q_PROPERTY(QVariantMap branchCompare READ branchCompare NOTIFY branchCompareChanged)
+    Q_PROPERTY(QVariantMap conflictSides READ conflictSides NOTIFY conflictSidesChanged)
+    Q_PROPERTY(bool canUndoFile READ canUndoFile NOTIFY fileUndoChanged)
+    Q_PROPERTY(QString fileUndoLabel READ fileUndoLabel NOTIFY fileUndoChanged)
+    Q_PROPERTY(QVariantList fileHistory READ fileHistory NOTIFY fileHistoryChanged)
+    Q_PROPERTY(QString fileHistoryPath READ fileHistoryPath NOTIFY fileHistoryChanged)
+    Q_PROPERTY(QStringList recentProjects READ recentProjects NOTIFY recentProjectsChanged)
+    Q_PROPERTY(QStringList favoriteRepos READ favoriteRepos NOTIFY favoritesChanged)
+    Q_PROPERTY(bool publishing READ publishing NOTIFY publishChanged)
+    Q_PROPERTY(QString publishStatus READ publishStatus NOTIFY publishChanged)
+    Q_PROPERTY(double cloningProgress READ cloningProgress NOTIFY cloneChanged)
+    Q_PROPERTY(QString cloningStage READ cloningStage NOTIFY cloneChanged)
+    Q_PROPERTY(QVariantMap githubActivity READ githubActivity NOTIFY githubActivityChanged)
+    Q_PROPERTY(QVariantMap updateInfo READ updateInfo NOTIFY updateChanged)
+    Q_PROPERTY(bool agentReviewActive READ agentReviewActive NOTIFY agentReviewChanged)
+    Q_PROPERTY(QStringList agentChangedPaths READ agentChangedPaths NOTIFY agentReviewChanged)
     Q_PROPERTY(QString githubUser READ githubUser NOTIFY githubChanged)
     Q_PROPERTY(QString projectsDir READ projectsDir NOTIFY githubChanged)
     Q_PROPERTY(bool githubTokenSaved READ githubTokenSaved NOTIFY githubChanged)
@@ -141,6 +169,30 @@ public:
     QStringList recentFiles() const { return m_recentFiles; }
     int editorFontDelta() const { return m_editorFontDelta; }
     QVariantMap savedUi() const;
+    bool formatOnSave() const { return m_formatOnSave; }
+    QVariantMap shortcuts() const { return m_shortcuts; }
+    QVariantList tasks() const { return m_tasks; }
+    QVariantList diagnostics() const { return m_diagnostics; }
+    bool diagnosticsRunning() const { return m_diagnosticsRunning; }
+    QStringList stashes() const { return m_stashes; }
+    QStringList remotes() const { return m_remotes; }
+    QStringList tags() const { return m_tags; }
+    QVariantMap branchCompare() const { return m_branchCompare; }
+    QVariantMap conflictSides() const { return m_conflictSides; }
+    bool canUndoFile() const { return !m_fileUndo.isEmpty(); }
+    QString fileUndoLabel() const;
+    QVariantList fileHistory() const { return m_fileHistory; }
+    QString fileHistoryPath() const { return m_fileHistoryPath; }
+    QStringList recentProjects() const { return m_recentProjects; }
+    QStringList favoriteRepos() const { return m_favoriteRepos; }
+    bool publishing() const { return m_publishing; }
+    QString publishStatus() const { return m_publishStatus; }
+    double cloningProgress() const { return m_cloningProgress; }
+    QString cloningStage() const { return m_cloningStage; }
+    QVariantMap githubActivity() const { return m_githubActivity; }
+    QVariantMap updateInfo() const { return m_updateInfo; }
+    bool agentReviewActive() const { return m_agentReviewActive; }
+    QStringList agentChangedPaths() const;
     QString githubUser() const { return m_githubUser; }
     QString projectsDir() const { return m_projectsDir; }
     bool githubTokenSaved() const { return !m_githubToken.isEmpty(); }
@@ -193,6 +245,7 @@ public:
     Q_INVOKABLE QString renderMarkup(const QString &text, const QString &kind) const;
     Q_INVOKABLE void openAgent();
     Q_INVOKABLE void openAgentWithFile();
+    Q_INVOKABLE QString agentPromptForFile() const;
     Q_INVOKABLE void openTerminal();
     Q_INVOKABLE bool saveGithubSettings(const QString &user, const QString &token, const QString &projectsDir);
     Q_INVOKABLE void clearGithubToken();
@@ -200,6 +253,44 @@ public:
     Q_INVOKABLE void refreshGithubLocalState();
     Q_INVOKABLE void cloneRepository(const QString &fullName);
     Q_INVOKABLE bool openInBrowser(const QString &path);
+    Q_INVOKABLE QString shortcut(const QString &action) const;
+    Q_INVOKABLE void setShortcut(const QString &action, const QString &sequence);
+    Q_INVOKABLE void resetShortcuts();
+    Q_INVOKABLE void setFormatOnSave(bool enabled);
+    Q_INVOKABLE QString formatText(const QString &path, const QString &text) const;
+    Q_INVOKABLE void runTask(const QString &id);
+    Q_INVOKABLE bool createProject(const QString &parentDir, const QString &name, const QString &templateId);
+    Q_INVOKABLE QStringList projectTemplates() const;
+    Q_INVOKABLE void runDiagnostics();
+    Q_INVOKABLE void stageHunk(const QString &path, int hunkIndex);
+    Q_INVOKABLE void unstageHunk(const QString &path, int hunkIndex);
+    Q_INVOKABLE void stashSave(const QString &message);
+    Q_INVOKABLE void stashPop(int index);
+    Q_INVOKABLE void stashDrop(int index);
+    Q_INVOKABLE void addRemote(const QString &name, const QString &url);
+    Q_INVOKABLE void removeRemote(const QString &name);
+    Q_INVOKABLE void createTag(const QString &name);
+    Q_INVOKABLE void deleteTag(const QString &name);
+    Q_INVOKABLE void compareBranches(const QString &base, const QString &head);
+    Q_INVOKABLE void loadConflictSides(const QString &path);
+    Q_INVOKABLE QStringList commitMessageSuggestions() const;
+    Q_INVOKABLE void undoFileOperation();
+    Q_INVOKABLE void showFileHistory(const QString &path);
+    Q_INVOKABLE int replaceInRepository(const QString &query, const QString &replacement, bool matchCase);
+    Q_INVOKABLE void publishRepository(const QString &description, bool isPrivate);
+    Q_INVOKABLE void cloneRepositoryWithOptions(const QString &fullName, const QString &branch, bool shallow);
+    Q_INVOKABLE void cancelClone();
+    Q_INVOKABLE void retryClone();
+    Q_INVOKABLE void toggleFavorite(const QString &fullName);
+    Q_INVOKABLE void fetchGithubActivity();
+    Q_INVOKABLE void searchGithub(const QString &query);
+    Q_INVOKABLE bool localRepoDirty(const QString &fullName) const;
+    Q_INVOKABLE bool detectGithubAuth();
+    Q_INVOKABLE void checkForUpdates(bool force = false);
+    Q_INVOKABLE QString appVersion() const;
+    Q_INVOKABLE void beginAgentReview();
+    Q_INVOKABLE void acceptAgentChanges();
+    Q_INVOKABLE void discardAgentChanges();
     Q_INVOKABLE void runScript(const QString &path);
     Q_INVOKABLE void stopScript();
     Q_INVOKABLE void clearOutput();
@@ -238,6 +329,21 @@ signals:
     void cloneChanged();
     void cloneFinished(const QString &fullName, const QString &path, bool ok, const QString &error);
     void operationFinished(const QString &operation, bool ok);
+    void settingsChanged();
+    void shortcutsChanged();
+    void tasksChanged();
+    void diagnosticsChanged();
+    void gitExtrasChanged();
+    void branchCompareChanged();
+    void conflictSidesChanged();
+    void fileUndoChanged();
+    void fileHistoryChanged();
+    void recentProjectsChanged();
+    void favoritesChanged();
+    void publishChanged();
+    void githubActivityChanged();
+    void updateChanged();
+    void agentReviewChanged();
 
 private:
     using GitDone = std::function<void(int exitCode, const QByteArray &out, const QString &err)>;
@@ -279,6 +385,17 @@ private:
     void runPdfAuxProcess(const QString &program, const QStringList &args,
                           std::function<void(int, const QByteArray &, const QString &)> done);
     bool openExternalFile(const QString &fullPath, const QString &kind);
+
+    void rebuildTasks();
+    void startTaskProcess(const QString &program, const QStringList &args, const QString &label);
+    void finishDiagnostics();
+    void refreshGitExtras();
+    void runGitWithInput(const QStringList &args, const QByteArray &input, GitDone done);
+    void pushFileUndo(const QVariantMap &entry);
+    void restoreAgentBaseline();
+    void githubGetJson(const QString &endpoint, int generation,
+                       const std::function<void(int, const QJsonObject &, const QJsonArray &, const QString &)> &done);
+    void cloneWithOptions(const QString &fullName, const QString &branch, bool shallow);
 
     QString m_repoPath;
     QString m_repoName;
@@ -364,6 +481,48 @@ private:
     QString m_cloningRepo;
     QString m_cloningDest;
     QString m_cloneOutput;
+
+    bool m_formatOnSave = false;
+    QVariantMap m_shortcuts;
+    QVariantList m_tasks;
+    QVariantList m_diagnostics;
+    bool m_diagnosticsRunning = false;
+    int m_diagnosticsGeneration = 0;
+    QProcess *m_diagProcess = nullptr;
+    QStringList m_stashes;
+    QStringList m_remotes;
+    QStringList m_tags;
+    QVariantMap m_branchCompare;
+    QVariantMap m_conflictSides;
+    QList<QVariantMap> m_fileUndo;
+    QVariantList m_fileHistory;
+    QString m_fileHistoryPath;
+    int m_fileHistoryGeneration = 0;
+    QStringList m_recentProjects;
+    QStringList m_favoriteRepos;
+    bool m_publishing = false;
+    QString m_publishStatus;
+    QString m_publishBranch;
+    double m_cloningProgress = 0.0;
+    QString m_cloningStage;
+    QString m_cloneBranch;
+    QString m_cloneUrl;
+    QString m_cloneRequestedFullName;
+    bool m_cloneShallow = false;
+    bool m_cloneCanceled = false;
+    QString m_lastCloneFullName;
+    QString m_lastCloneBranch;
+    bool m_lastCloneShallow = false;
+    QVariantMap m_githubActivity;
+    int m_githubActivityGeneration = 0;
+    int m_githubActivityPending = 0;
+    int m_githubSearchGeneration = 0;
+    QVariantMap m_updateInfo;
+    int m_updateGeneration = 0;
+    bool m_agentReviewActive = false;
+    QHash<QString, QByteArray> m_agentBaselineFiles;
+    QSet<QString> m_agentBaselineAbsent;
+    QStringList m_agentBaselineChanged;
 
     std::unique_ptr<QSettings> m_settings;
 

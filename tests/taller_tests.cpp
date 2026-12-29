@@ -33,6 +33,7 @@
 #include "backend.h"
 #include "highlighter.h"
 #include "qmltypes.h"
+#include "terminal.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -741,6 +742,7 @@ private slots:
         EnvGuard configGuard("XDG_CONFIG_HOME");
         EnvGuard repoGuard("TALLER_REPO");
         configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
         repoGuard.set(repo.toUtf8());
 
         {
@@ -780,6 +782,7 @@ private slots:
         EnvGuard repoGuard("TALLER_REPO");
         EnvGuard apiGuard("TALLER_GITHUB_API");
         configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
         repoGuard.unset();
         MockGithubServer mock;
         apiGuard.set(mock.baseUrl().toUtf8());
@@ -920,6 +923,7 @@ private slots:
         EnvGuard repoGuard("TALLER_REPO");
         EnvGuard apiGuard("TALLER_GITHUB_API");
         configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
         repoGuard.unset();
         MockGithubServer mock;
         apiGuard.set(mock.baseUrl().toUtf8());
@@ -1605,6 +1609,453 @@ private slots:
             }
         }
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void terminalSessionsRunCommandsAndShells() {
+        QTemporaryDir dir;
+        TerminalSession session;
+        session.startCommand(dir.path(), "/bin/sh", {"-c", "printf 'hola terminal\\n'"}, 60, 12);
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("hola terminal"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!session.running(), 5000);
+        QVERIFY(session.error().isEmpty());
+
+        session.resize(40, 10);
+        QCOMPARE(session.cols(), 40);
+        QCOMPARE(session.rows(), 10);
+        session.startShell(dir.path(), 60, 12);
+        QTRY_VERIFY_WITH_TIMEOUT(session.running(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!session.text().isEmpty(), 5000);
+        session.sendText("printf 'shell-listo\\n'\n");
+        QTRY_VERIFY_WITH_TIMEOUT(session.text().contains("shell-listo"), 8000);
+        session.stop();
+        QTRY_VERIFY(!session.running());
+    }
+
+    void backendHandlesShortcutsTasksTemplatesAndFormatting() {
+        QTemporaryDir config, repoDir, binDir, projects;
+        const QString repo = makeRepo(repoDir.path());
+        QVERIFY(write(repo + "/package.json",
+                      "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"build\": \"echo build\",\n"
+                      "    \"test\": \"echo test\"\n  }\n}\n"));
+        QVERIFY(write(repo + "/Makefile", "all:\n\techo all\n\nclean:\n\trm -rf build\n"));
+        QVERIFY(write(repo + "/Cargo.toml", "[package]\nname = \"demo\"\n"));
+        QVERIFY(write(repo + "/pyproject.toml", "[project]\nname = \"demo\"\n"));
+        QVERIFY(write(repo + "/app.js", "const x=1\n"));
+        const QString prettier = binDir.path() + "/prettier";
+        QVERIFY(write(prettier, "#!/bin/sh\ncat >/dev/null\nprintf 'FORMATTED\\n'\n"));
+        QVERIFY(QFile::setPermissions(prettier, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard pathGuard("PATH");
+        configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
+        repoGuard.set(repo.toUtf8());
+        pathGuard.set((binDir.path() + ":" + QString::fromLocal8Bit(qgetenv("PATH"))).toUtf8());
+
+        {
+            Backend backend;
+            QTRY_VERIFY(backend.repoValid());
+            QTRY_VERIFY(backend.files().contains("package.json"));
+
+            // Shortcuts have defaults, can be changed and reset.
+            QCOMPARE(backend.shortcut("save"), QString("Ctrl+S"));
+            QCOMPARE(backend.shortcut("commandPalette"), QString("Ctrl+Shift+P"));
+            backend.setShortcut("save", "Ctrl+Alt+S");
+            QCOMPARE(backend.shortcut("save"), QString("Ctrl+Alt+S"));
+            backend.setShortcut("unknownAction", "Ctrl+U");
+            QVERIFY(!backend.shortcuts().contains("unknownAction"));
+
+            // Tasks are detected from package.json, Makefile, Cargo.toml and pyproject.toml.
+            QTRY_VERIFY(backend.tasks().size() >= 6);
+            QSet<QString> ids;
+            for (const QVariant &value : backend.tasks())
+                ids.insert(value.toMap().value("id").toString());
+            QVERIFY(ids.contains("npm:build"));
+            QVERIFY(ids.contains("npm:test"));
+            QVERIFY(ids.contains("make:all"));
+            QVERIFY(ids.contains("make:clean"));
+            QVERIFY(ids.contains("cargo:build"));
+            QVERIFY(ids.contains("pytest"));
+
+            // Format on save uses an available formatter and stores the setting.
+            QVERIFY(!backend.formatOnSave());
+            backend.setFormatOnSave(true);
+            QVERIFY(backend.formatOnSave());
+            QCOMPARE(backend.formatText("app.js", "const x=1\n"), QString("FORMATTED\n"));
+            QCOMPARE(backend.formatText("notes.unknown", "texto"), QString("texto"));
+            backend.openFile("app.js");
+            QTRY_COMPARE(backend.currentFile(), QString("app.js"));
+            QVERIFY(backend.saveFile("const x=1\n"));
+            QFile formatted(repo + "/app.js");
+            QVERIFY(formatted.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(formatted.readAll()), QString("FORMATTED\n"));
+
+            // The new-project wizard templates create a folder and open it as a repo.
+            QVERIFY(backend.projectTemplates().contains("web"));
+            QVERIFY(!backend.createProject(projects.path(), "bad name!", "empty"));
+            QVERIFY(backend.message().contains("Invalid project name"));
+            QVERIFY(backend.createProject(projects.path(), "mi-web", "web"));
+            const QString created = projects.path() + "/mi-web";
+            QCOMPARE(backend.repoPath(), created);
+            QVERIFY(QFileInfo::exists(created + "/.git"));
+            QVERIFY(QFileInfo::exists(created + "/index.html"));
+            QVERIFY(QFileInfo::exists(created + "/style.css"));
+            QVERIFY(QFileInfo::exists(created + "/app.js"));
+            QVERIFY(backend.recentProjects().contains(created));
+        }
+        {
+            // Shortcuts, format-on-save and recent projects survive a restart.
+            Backend backend;
+            QTRY_VERIFY(backend.repoValid());
+            QCOMPARE(backend.shortcut("save"), QString("Ctrl+Alt+S"));
+            QVERIFY(backend.formatOnSave());
+            QVERIFY(backend.recentProjects().contains(projects.path() + "/mi-web"));
+            backend.resetShortcuts();
+            QCOMPARE(backend.shortcut("save"), QString("Ctrl+S"));
+            backend.setFormatOnSave(false);
+            QVERIFY(!backend.formatOnSave());
+        }
+    }
+
+    void backendHandlesDiagnosticsGitExtrasHistoryAndUndo() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/historial.txt", "uno\n"));
+        QVERIFY(write(repo + "/README.md", "# Demo\nCambio README\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Cambio README"}));
+        QVERIFY(runGit(repo, {"checkout", "-b", "experimento"}));
+        QVERIFY(write(repo + "/experimento.txt", "rama\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Experimento"}));
+        QVERIFY(runGit(repo, {"checkout", "main"}));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.repoValid());
+
+        // Invalid JSON shows up as a diagnostic and disappears once fixed.
+        QVERIFY(write(repo + "/broken.json", "{\n  \"a\": \n}\n"));
+        backend.refresh();
+        QTRY_VERIFY(backend.files().contains("broken.json"));
+        backend.openFile("broken.json");
+        QTRY_COMPARE(backend.currentFile(), QString("broken.json"));
+        backend.runDiagnostics();
+        QVERIFY(!backend.diagnostics().isEmpty());
+        const QVariantMap diag = backend.diagnostics().first().toMap();
+        QCOMPARE(diag.value("path").toString(), QString("broken.json"));
+        QCOMPARE(diag.value("source").toString(), QString("json"));
+        QVERIFY(diag.value("line").toInt() >= 1);
+        QVERIFY(write(repo + "/broken.json", "{\n  \"a\": 1\n}\n"));
+        backend.reloadCurrent();
+        QTRY_COMPARE(backend.fileContent(), QString("{\n  \"a\": 1\n}\n"));
+        backend.runDiagnostics();
+        QVERIFY(backend.diagnostics().isEmpty());
+
+        // Branch comparison lists commits and changed files.
+        backend.compareBranches("main", "experimento");
+        QTRY_VERIFY(!backend.branchCompare().value("loading").toBool());
+        QCOMPARE(backend.branchCompare().value("base").toString(), QString("main"));
+        QCOMPARE(backend.branchCompare().value("head").toString(), QString("experimento"));
+        QVERIFY(backend.branchCompare().value("commits").toString().contains("Experimento"));
+        QVERIFY(backend.branchCompare().value("stat").toString().contains("experimento.txt"));
+        backend.compareBranches("bad branch", "main");
+        QVERIFY(backend.message().contains("Choose two branches to compare"));
+
+        // Staging and unstaging a hunk works without staging the whole file.
+        QVERIFY(write(repo + "/README.md", "# Demo\nCambio hunk\n"));
+        backend.stageHunk("README.md", 0);
+        QTRY_VERIFY(backend.hasStaged());
+        backend.unstageHunk("README.md", 0);
+        QTRY_VERIFY(!backend.hasStaged());
+        QVERIFY(backend.commitMessageSuggestions().size() >= 2);
+        QVERIFY(backend.commitMessageSuggestions().first().startsWith("Update README.md"));
+
+        // Replace across the repository and undo file delete/rename.
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        QCOMPARE(backend.replaceInRepository("hola", "chau", true), 1);
+        QFile code(repo + "/sub/code.txt");
+        QVERIFY(code.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(code.readAll()), QString("chau\n"));
+        QCOMPARE(backend.replaceInRepository("no-existe", "x", false), 0);
+        QVERIFY(backend.deleteFile("sub/code.txt"));
+        QVERIFY(!QFileInfo::exists(repo + "/sub/code.txt"));
+        QVERIFY(backend.canUndoFile());
+        QVERIFY(backend.fileUndoLabel().contains("sub/code.txt"));
+        backend.undoFileOperation();
+        QVERIFY(QFileInfo::exists(repo + "/sub/code.txt"));
+        QFile restored(repo + "/sub/code.txt");
+        QVERIFY(restored.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(restored.readAll()), QString("chau\n"));
+        QVERIFY(backend.renameFile("README.md", "GUIA.md"));
+        QVERIFY(QFileInfo::exists(repo + "/GUIA.md"));
+        QVERIFY(backend.canUndoFile());
+        backend.undoFileOperation();
+        QVERIFY(QFileInfo::exists(repo + "/README.md"));
+        QVERIFY(!QFileInfo::exists(repo + "/GUIA.md"));
+
+        // Per-file history, stashes, remotes and tags.
+        backend.showFileHistory("README.md");
+        QTRY_VERIFY(backend.fileHistoryPath() == "README.md" && !backend.fileHistory().isEmpty());
+        QCOMPARE(backend.fileHistory().first().toMap().value("subject").toString(),
+                 QString("Cambio README"));
+
+        backend.stashSave("trabajo wip");
+        QTRY_VERIFY(!backend.stashes().isEmpty());
+        QVERIFY(backend.stashes().first().contains("trabajo wip"));
+        QTRY_VERIFY(backend.changedPaths().isEmpty());
+        backend.stashPop(0);
+        QTRY_VERIFY(backend.stashes().isEmpty());
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+
+        backend.addRemote("upstream", "https://example.invalid/demo.git");
+        QTRY_VERIFY(backend.remotes().contains("upstream"));
+        backend.removeRemote("upstream");
+        QTRY_VERIFY(!backend.remotes().contains("upstream"));
+        backend.createTag("v1.0.0");
+        QTRY_VERIFY(backend.tags().contains("v1.0.0"));
+        backend.deleteTag("v1.0.0");
+        QTRY_VERIFY(!backend.tags().contains("v1.0.0"));
+    }
+
+    void backendLoadsConflictSidesAndReviewsAgentChanges() {
+        QTemporaryDir dir;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(runGit(repo, {"config", "merge.conflictStyle", "diff3"}));
+        QVERIFY(runGit(repo, {"checkout", "-b", "otra"}));
+        QVERIFY(write(repo + "/README.md", "# Rama\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Rama"}));
+        QVERIFY(runGit(repo, {"checkout", "main"}));
+        QVERIFY(write(repo + "/README.md", "# Principal\n"));
+        QVERIFY(runGit(repo, {"add", "-A"}));
+        QVERIFY(runGit(repo, {"commit", "-m", "Principal"}));
+        QVERIFY(!runGit(repo, {"merge", "otra"}));
+
+        Backend backend(repo);
+        QTRY_VERIFY(backend.mergeInProgress());
+        backend.loadConflictSides("README.md");
+        QCOMPARE(backend.conflictSides().value("path").toString(), QString("README.md"));
+        QVERIFY(backend.conflictSides().value("ours").toString().contains("# Principal"));
+        QVERIFY(backend.conflictSides().value("base").toString().contains("# Demo"));
+        QVERIFY(backend.conflictSides().value("theirs").toString().contains("# Rama"));
+
+        backend.openFile("README.md");
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        QTRY_VERIFY(backend.fileContent().contains("<<<<<<<"));
+        backend.runDiagnostics();
+        QVERIFY(!backend.diagnostics().isEmpty());
+        QCOMPARE(backend.diagnostics().first().toMap().value("source").toString(),
+                 QString("conflict"));
+        backend.abortMerge();
+        QTRY_VERIFY(!backend.mergeInProgress());
+        QTRY_VERIFY(backend.conflictPaths().isEmpty());
+
+        // A review can discard or keep whatever opencode changed since its snapshot.
+        QVERIFY(write(repo + "/README.md", "# base local\n"));
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        backend.beginAgentReview();
+        QVERIFY(backend.agentReviewActive());
+        QVERIFY(write(repo + "/README.md", "# cambio agente\n"));
+        QVERIFY(write(repo + "/nuevo.txt", "nuevo\n"));
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().contains("nuevo.txt"));
+        backend.discardAgentChanges();
+        QVERIFY(!backend.agentReviewActive());
+        QFile reverted(repo + "/README.md");
+        QVERIFY(reverted.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(reverted.readAll()), QString("# base local\n"));
+        QVERIFY(!QFileInfo::exists(repo + "/nuevo.txt"));
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        QTRY_VERIFY(!backend.changedPaths().contains("nuevo.txt"));
+
+        backend.beginAgentReview();
+        QVERIFY(write(repo + "/README.md", "# aceptado\n"));
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        backend.acceptAgentChanges();
+        QVERIFY(!backend.agentReviewActive());
+        QFile kept(repo + "/README.md");
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(kept.readAll()), QString("# aceptado\n"));
+    }
+
+    void backendGithubExtrasActivitySearchPublishAndUpdates() {
+        QTemporaryDir config, projects, sourceDir, bareDir;
+        const QString repo = makeRepo(bareDir.path());
+        const QString bare = bareDir.path() + "/remote.git";
+        QVERIFY(runGit(bareDir.path(), {"init", "--bare", bare}));
+        const QString source = makeRepo(sourceDir.path());
+        QVERIFY(runGit(source, {"checkout", "-b", "feature"}));
+        QVERIFY(write(source + "/feature.txt", "rama\n"));
+        QVERIFY(runGit(source, {"add", "-A"}));
+        QVERIFY(runGit(source, {"commit", "-m", "Rama feature"}));
+        QVERIFY(runGit(source, {"checkout", "main"}));
+        const QString sourceUrl = QUrl::fromLocalFile(source).toString();
+        const QString bareUrl = QUrl::fromLocalFile(bare).toString();
+
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard apiGuard("TALLER_GITHUB_API");
+        configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
+        repoGuard.set(repo.toUtf8());
+        MockGithubServer mock;
+        apiGuard.set(mock.baseUrl().toUtf8());
+        mock.handler = [&](const QString &path, const QByteArray &auth) -> MockReply {
+            if (path == "/user") {
+                if (auth != "Bearer secret-token")
+                    return {401, "{\"message\":\"Bad credentials\"}"};
+                return {200, "{\"login\":\"octocat\"}"};
+            }
+            if (path.startsWith("/user/repos?") || path.startsWith("/users/octocat/repos")) {
+                QJsonArray repos;
+                repos.append(githubRepoJson("demo", "Proyecto demo", sourceUrl));
+                return {200, QJsonDocument(repos).toJson(QJsonDocument::Compact)};
+            }
+            if (path == "/user/repos")
+                return {201, QJsonDocument(QJsonObject{{"clone_url", bareUrl},
+                                                       {"html_url", "https://github.com/octocat/published"}})
+                                   .toJson(QJsonDocument::Compact)};
+            if (path.startsWith("/search/issues?q=")) {
+                QJsonArray items;
+                items.append(QJsonObject{{"title", path.contains("type%3Apr") ? "PR de prueba" : "Issue de prueba"},
+                                         {"number", 7},
+                                         {"html_url", "https://github.com/octocat/demo/issues/7"},
+                                         {"repository_url", "https://api.github.com/repos/octocat/demo"},
+                                         {"state", "open"},
+                                         {"updated_at", "2026-12-27T10:00:00Z"}});
+                return {200, QJsonDocument(QJsonObject{{"items", items}}).toJson(QJsonDocument::Compact)};
+            }
+            if (path == "/notifications?all=false&per_page=30") {
+                if (auth != "Bearer secret-token")
+                    return {401, "{\"message\":\"Bad credentials\"}"};
+                QJsonArray items;
+                items.append(QJsonObject{{"type", "Issue"},
+                                         {"reason", "mention"},
+                                         {"updated_at", "2026-12-27T10:00:00Z"},
+                                         {"subject", QJsonObject{{"title", "Notificacion"}}},
+                                         {"repository", QJsonObject{{"full_name", "octocat/demo"},
+                                                                    {"html_url", "https://github.com/octocat/demo"}}}});
+                return {200, QJsonDocument(items).toJson(QJsonDocument::Compact)};
+            }
+            if (path == "/repos/octocat/demo/actions/runs?per_page=5") {
+                QJsonArray runs;
+                runs.append(QJsonObject{{"name", "CI"},
+                                        {"display_title", "Build"},
+                                        {"status", "completed"},
+                                        {"conclusion", "success"},
+                                        {"head_branch", "main"},
+                                        {"html_url", "https://github.com/octocat/demo/actions/runs/1"},
+                                        {"updated_at", "2026-12-27T10:00:00Z"}});
+                return {200, QJsonDocument(QJsonObject{{"workflow_runs", runs}}).toJson(QJsonDocument::Compact)};
+            }
+            if (path == "/search/repositories?q=demo&per_page=30") {
+                QJsonArray items;
+                items.append(githubRepoJson("demo", "Proyecto demo", sourceUrl));
+                return {200, QJsonDocument(QJsonObject{{"items", items}}).toJson(QJsonDocument::Compact)};
+            }
+            if (path == "/repos/Hyppycamboyano/Taller/releases/latest")
+                return {200, QJsonDocument(QJsonObject{{"tag_name", "v99.0.0"},
+                                                       {"html_url", "https://github.com/Hyppycamboyano/Taller/releases/tag/v99.0.0"}})
+                                   .toJson(QJsonDocument::Compact)};
+            return {404, "{\"message\":\"Not Found\"}"};
+        };
+
+        Backend backend;
+        QTRY_VERIFY(backend.repoValid());
+        QVERIFY(backend.saveGithubSettings("octocat", "secret-token", projects.path()));
+        backend.fetchGithubRepos();
+        QTRY_VERIFY(!backend.githubLoading());
+        QCOMPARE(backend.githubRepos().size(), 1);
+
+        // Favorites are toggled and reflected in the list.
+        QVERIFY(!backend.favoriteRepos().contains("octocat/demo"));
+        backend.toggleFavorite("octocat/demo");
+        QVERIFY(backend.favoriteRepos().contains("octocat/demo"));
+        QVERIFY(backend.githubRepos().first().toMap().value("favorite").toBool());
+        backend.toggleFavorite("octocat/demo");
+        QVERIFY(!backend.favoriteRepos().contains("octocat/demo"));
+
+        // Activity loads issues, pull requests, notifications and Actions.
+        backend.fetchGithubActivity();
+        QTRY_VERIFY(!backend.githubActivity().value("loading").toBool());
+        const QVariantMap activity = backend.githubActivity();
+        QCOMPARE(activity.value("error").toString(), QString());
+        QCOMPARE(activity.value("issues").toList().size(), 1);
+        QCOMPARE(activity.value("issues").toList().first().toMap().value("title").toString(),
+                 QString("Issue de prueba"));
+        QCOMPARE(activity.value("pulls").toList().size(), 1);
+        QCOMPARE(activity.value("pulls").toList().first().toMap().value("title").toString(),
+                 QString("PR de prueba"));
+        QCOMPARE(activity.value("notifications").toList().size(), 1);
+        QCOMPARE(activity.value("notifications").toList().first().toMap().value("title").toString(),
+                 QString("Notificacion"));
+        QCOMPARE(activity.value("actions").toList().size(), 1);
+        QCOMPARE(activity.value("actions").toList().first().toMap().value("name").toString(),
+                 QString("CI"));
+
+        // Cross-repository search.
+        backend.searchGithub("demo");
+        QTRY_VERIFY(!backend.githubActivity().value("searchLoading").toBool());
+        const QVariantList results = backend.githubActivity().value("searchResults").toList();
+        QCOMPARE(results.size(), 1);
+        QCOMPARE(results.first().toMap().value("fullName").toString(), QString("octocat/demo"));
+
+        // Clone with a branch and shallow history.
+        QSignalSpy cloneSpy(&backend, &Backend::cloneFinished);
+        backend.cloneRepositoryWithOptions("octocat/demo", "feature", true);
+        QTRY_VERIFY(!backend.cloning());
+        QTRY_COMPARE(cloneSpy.count(), 1);
+        QCOMPARE(cloneSpy.first().at(2).toBool(), true);
+        const QString cloned = projects.path() + "/demo";
+        QVERIFY(QFileInfo::exists(cloned + "/feature.txt"));
+        QVERIFY(QFileInfo::exists(cloned + "/.git/shallow"));
+        QFile head(cloned + "/.git/HEAD");
+        QVERIFY(head.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(head.readAll()).contains("feature"));
+        QVERIFY(backend.githubRepos().first().toMap().value("cloned").toBool());
+        QVERIFY(backend.localRepoDirty("octocat/demo") == false);
+        QVERIFY(write(cloned + "/dirty.txt", "cambio\n"));
+        QVERIFY(backend.localRepoDirty("octocat/demo"));
+
+        // Publishing creates the remote, adds origin and pushes HEAD.
+        QSignalSpy publishSpy(&backend, &Backend::operationFinished);
+        backend.publishRepository("Proyecto publicado", true);
+        QTRY_VERIFY(sawOperation(publishSpy, "publish", true));
+        QVERIFY(!backend.publishing());
+        QVERIFY(backend.publishStatus().contains("https://github.com/octocat/published"));
+        QVERIFY(backend.remotes().contains("origin"));
+        QVERIFY(!gitOutput(bare, {"for-each-ref", "--format=%(refname)"}).isEmpty());
+
+        // Update check compares the latest GitHub release tag with the app version.
+        backend.checkForUpdates(true);
+        QTRY_VERIFY(!backend.updateInfo().value("checking").toBool());
+        QVERIFY(backend.updateInfo().value("checked").toBool());
+        QVERIFY(backend.updateInfo().value("available").toBool());
+        QCOMPARE(backend.updateInfo().value("latest").toString(), QString("v99.0.0"));
+        QVERIFY(backend.updateInfo().value("url").toString().contains("v99.0.0"));
+    }
+
+    void backendDetectsGithubTokenFromEnvironment() {
+        QTemporaryDir config;
+        EnvGuard configGuard("XDG_CONFIG_HOME");
+        EnvGuard repoGuard("TALLER_REPO");
+        EnvGuard githubGuard("GITHUB_TOKEN");
+        EnvGuard ghGuard("GH_TOKEN");
+        configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
+        repoGuard.unset();
+        githubGuard.set("env-token");
+        ghGuard.unset();
+
+        Backend backend;
+        QVERIFY(!backend.githubTokenSaved());
+        QVERIFY(backend.detectGithubAuth());
+        QVERIFY(backend.githubTokenSaved());
+        QCOMPARE(backend.message(), QString("GitHub token detected."));
+        QVERIFY(backend.githubError().isEmpty());
     }
 
     void windowLoadsAndAnswersTheKeyboard() {
@@ -2619,6 +3070,7 @@ private slots:
         EnvGuard repoGuard("TALLER_REPO");
         EnvGuard apiGuard("TALLER_GITHUB_API");
         configGuard.set(config.path().toUtf8());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, config.path());
         repoGuard.unset();
         MockGithubServer mock;
         apiGuard.set(mock.baseUrl().toUtf8());
@@ -2715,6 +3167,248 @@ private slots:
         QTRY_COMPARE(editor->property("text").toString(), QString("# Demo\n"));
         QTRY_COMPARE(window->title(), QString("demo — Taller"));
         QVERIFY(QFileInfo::exists(projects.path() + "/demo/.git"));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowExposesNewEditingToolsAndDialogs() {
+        QTemporaryDir dir, projects;
+        const QString repo = makeRepo(dir.path());
+        QVERIFY(write(repo + "/package.json",
+                      "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"build\": \"echo build\"\n  }\n}\n"));
+        QVERIFY(write(repo + "/Makefile", "all:\n\techo all\n"));
+        QVERIFY(write(repo + "/broken.json", "{\n  \"a\": \n}\n"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(repo);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        auto *editor = item(window->contentItem(), "editor");
+        QVERIFY(editor);
+
+        // Find and replace inside the file.
+        editor->setProperty("text", "# Demo\nhola hola\nlinea 3\nlinea 4\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "openReplace"));
+        auto *findField = item(window->contentItem(), "findField");
+        auto *replaceField = item(window->contentItem(), "replaceField");
+        auto *replaceAllButton = item(window->contentItem(), "replaceAllButton");
+        QVERIFY(findField && replaceField && replaceAllButton);
+        QTRY_VERIFY(findField->isVisible());
+        QTRY_VERIFY(replaceField->isVisible());
+        findField->setProperty("text", "hola");
+        replaceField->setProperty("text", "chau");
+        QVERIFY(QMetaObject::invokeMethod(replaceAllButton, "clicked"));
+        QTRY_COMPARE(editor->property("text").toString(),
+                     QString("# Demo\nchau chau\nlinea 3\nlinea 4\n"));
+        QVERIFY(QMetaObject::invokeMethod(window, "closeFind"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!window->property("dirty").toBool());
+
+        // Open tabs keep per-tab buffers and dirty state.
+        auto *tabList = item(window->contentItem(), "editorTabList");
+        QVERIFY(tabList);
+        QTRY_VERIFY(QMetaObject::invokeMethod(window, "selectFile",
+                                              Q_ARG(QVariant, QString("sub/code.txt"))));
+        QTRY_COMPARE(backend.currentFile(), QString("sub/code.txt"));
+        QTRY_COMPARE(tabList->property("count").toInt(), 2);
+        QTRY_COMPARE(editor->property("text").toString(), QString("hola\n"));
+        editor->setProperty("text", "hola editado\n");
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "switchTab",
+                                          Q_ARG(QVariant, QString("README.md"))));
+        QTRY_COMPARE(backend.currentFile(), QString("README.md"));
+        QTRY_VERIFY(!window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "switchTab",
+                                          Q_ARG(QVariant, QString("sub/code.txt"))));
+        QTRY_COMPARE(backend.currentFile(), QString("sub/code.txt"));
+        QTRY_COMPARE(editor->property("text").toString(), QString("hola editado\n"));
+        QTRY_VERIFY(window->property("dirty").toBool());
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!window->property("dirty").toBool());
+
+        // Detected project tasks appear in the Output tab.
+        QTRY_VERIFY(backend.tasks().size() >= 2);
+        QTRY_VERIFY(item(window->contentItem(), "taskButton") != nullptr);
+
+        // Problems tab lists diagnostics for the open file.
+        backend.openFile("broken.json");
+        QTRY_COMPARE(backend.currentFile(), QString("broken.json"));
+        backend.runDiagnostics();
+        QTRY_VERIFY(!backend.diagnostics().isEmpty());
+        window->setProperty("dockTab", 5);
+        auto *diagnosticsList = item(window->contentItem(), "diagnosticsList");
+        QVERIFY(diagnosticsList);
+        QTRY_COMPARE(diagnosticsList->property("count").toInt(), backend.diagnostics().size());
+        QTRY_VERIFY(diagnosticsList->isVisible());
+        QVERIFY(item(window->contentItem(), "runDiagnosticsButton") != nullptr);
+
+        // Terminal and opencode live in bottom dock tabs with their controls.
+        window->setProperty("dockTab", 3);
+        QTRY_VERIFY(item(window->contentItem(), "terminalInput") != nullptr);
+        window->setProperty("dockTab", 4);
+        QVERIFY(item(window->contentItem(), "agentInput") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentExplainButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentReviewFileButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentRefactorButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentFixButton") != nullptr);
+        QVERIFY(item(window->contentItem(), "agentModelField") != nullptr);
+
+        // Command palette, go-to-line, git tools, file history and settings dialogs.
+        QVERIFY(QMetaObject::invokeMethod(window, "openPalette"));
+        auto *palette = window->findChild<QObject *>("commandPalette");
+        QVERIFY(palette);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        auto *paletteField = palette->findChild<QObject *>("paletteField");
+        auto *paletteList = palette->findChild<QObject *>("paletteList");
+        QVERIFY(paletteField && paletteList);
+        QTRY_VERIFY(paletteList->property("count").toInt() > 10);
+        paletteField->setProperty("text", "project");
+        QTRY_VERIFY(paletteList->property("count").toInt() >= 1);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!palette->property("visible").toBool());
+
+        backend.openFile("sub/code.txt");
+        QTRY_COMPARE(backend.currentFile(), QString("sub/code.txt"));
+        QVERIFY(QMetaObject::invokeMethod(window, "openGoToLine"));
+        auto *goToLine = window->findChild<QObject *>("goToLineDialog");
+        QVERIFY(goToLine);
+        QTRY_VERIFY(goToLine->property("opened").toBool());
+        auto *goToLineField = goToLine->findChild<QObject *>("goToLineField");
+        auto *goToLineButton = goToLine->findChild<QObject *>("goToLineButton");
+        QVERIFY(goToLineField && goToLineButton);
+        goToLineField->setProperty("text", "1");
+        QVERIFY(QMetaObject::invokeMethod(goToLineButton, "clicked"));
+        QTRY_VERIFY(!goToLine->property("visible").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(window, "openGitExtrasDialog"));
+        auto *gitExtras = window->findChild<QObject *>("gitExtrasDialog");
+        QVERIFY(gitExtras);
+        QTRY_VERIFY(gitExtras->property("opened").toBool());
+        QVERIFY(gitExtras->findChild<QObject *>("stashMessageField"));
+        QVERIFY(gitExtras->findChild<QObject *>("stashSaveButton"));
+        QVERIFY(gitExtras->findChild<QObject *>("remoteNameField"));
+        QVERIFY(gitExtras->findChild<QObject *>("remoteUrlField"));
+        QVERIFY(gitExtras->findChild<QObject *>("tagNameField"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!gitExtras->property("visible").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(window, "openFileHistory",
+                                          Q_ARG(QVariant, QString("README.md"))));
+        auto *fileHistory = window->findChild<QObject *>("fileHistoryDialog");
+        QVERIFY(fileHistory);
+        QTRY_VERIFY(fileHistory->property("opened").toBool());
+        QTRY_VERIFY(!backend.fileHistory().isEmpty());
+        auto *historyContent = fileHistory->property("contentItem").value<QQuickItem *>();
+        QVERIFY(historyContent);
+        auto *fileHistoryList = item(historyContent, "fileHistoryList");
+        QVERIFY(fileHistoryList);
+        QTRY_VERIFY(fileHistoryList->property("count").toInt() >= 1);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!fileHistory->property("visible").toBool());
+
+        // Settings expose format-on-save, shortcut editing and updates.
+        auto *settingsButton = item(window->contentItem(), "settingsButton");
+        QVERIFY(settingsButton);
+        QVERIFY(QMetaObject::invokeMethod(settingsButton, "clicked"));
+        auto *settings = window->findChild<QObject *>("settingsDialog");
+        QVERIFY(settings);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QVERIFY(settings->findChild<QObject *>("settingsRepoField"));
+        QVERIFY(settings->findChild<QObject *>("formatOnSaveCheckBox"));
+        QVERIFY(settings->findChild<QObject *>("resetShortcutsButton"));
+        QVERIFY(settings->findChild<QObject *>("checkUpdatesButton"));
+        QVERIFY(settings->findChild<QObject *>("appVersionLabel"));
+        auto *settingsContent = settings->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+        QVERIFY(item(settingsContent, "shortcutField_save") != nullptr);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settings->property("visible").toBool());
+
+        // GitHub dialog has repository, activity, publish and search tabs.
+        auto *githubButton = item(window->contentItem(), "githubButton");
+        QVERIFY(githubButton);
+        QVERIFY(QMetaObject::invokeMethod(githubButton, "clicked"));
+        auto *githubDialog = window->findChild<QObject *>("githubDialog");
+        QVERIFY(githubDialog);
+        QTRY_VERIFY(githubDialog->property("opened").toBool());
+        QVERIFY(githubDialog->findChild<QObject *>("githubDetectButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubReposTabButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubActivityTabButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubPublishTabButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubSearchTabButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubSortButton"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubHideForksBox"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubHideArchivedBox"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubFavoritesOnlyBox"));
+        QVERIFY(githubDialog->findChild<QObject *>("cloneBranchField"));
+        QVERIFY(githubDialog->findChild<QObject *>("cloneShallowBox"));
+        QVERIFY(githubDialog->findChild<QObject *>("publishDescriptionField"));
+        QVERIFY(githubDialog->findChild<QObject *>("publishPrivateBox"));
+        QVERIFY(githubDialog->findChild<QObject *>("githubSearchField"));
+        auto *publishTab = githubDialog->findChild<QObject *>("githubPublishTabButton");
+        QVERIFY(QMetaObject::invokeMethod(publishTab, "clicked"));
+        QTRY_COMPARE(window->property("githubTab").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!githubDialog->property("visible").toBool());
+
+        // Opencode review banner keeps or discards changes from the Changes tab.
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().contains("README.md"));
+        backend.beginAgentReview();
+        QVERIFY(backend.agentReviewActive());
+        QVERIFY(write(repo + "/README.md", "# cambio agente\n"));
+        QVERIFY(write(repo + "/agente.txt", "temporal\n"));
+        backend.refresh();
+        QTRY_VERIFY(backend.changedPaths().contains("agente.txt"));
+        window->setProperty("dockTab", 0);
+        auto *reviewBanner = item(window->contentItem(), "agentReviewBanner");
+        auto *discardAgent = item(window->contentItem(), "discardAgentButton");
+        QVERIFY(reviewBanner && discardAgent);
+        QTRY_VERIFY(reviewBanner->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(discardAgent, "clicked"));
+        QTRY_VERIFY(!backend.agentReviewActive());
+        QTRY_VERIFY(!backend.changedPaths().contains("agente.txt"));
+        QFile restoredReadme(repo + "/README.md");
+        QVERIFY(restoredReadme.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(restoredReadme.readAll()),
+                 QString("# Demo\nchau chau\nlinea 3\nlinea 4\n"));
+
+        // New-project wizard creates a template and opens it.
+        QVERIFY(QMetaObject::invokeMethod(window, "openProjectWizard"));
+        auto *wizard = window->findChild<QObject *>("projectWizard");
+        QVERIFY(wizard);
+        QTRY_VERIFY(wizard->property("opened").toBool());
+        auto *nameField = wizard->findChild<QObject *>("projectNameField");
+        auto *parentField = wizard->findChild<QObject *>("projectParentField");
+        auto *createButton = wizard->findChild<QObject *>("projectCreateButton");
+        QVERIFY(nameField && parentField && createButton);
+        nameField->setProperty("text", "mi-web");
+        parentField->setProperty("text", projects.path());
+        window->setProperty("projectTemplate", "web");
+        QVERIFY(QMetaObject::invokeMethod(createButton, "clicked"));
+        QTRY_COMPARE(backend.repoName(), QString("mi-web"));
+        QVERIFY(QFileInfo::exists(projects.path() + "/mi-web/index.html"));
+        QTRY_VERIFY(!wizard->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

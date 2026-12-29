@@ -1,0 +1,34 @@
+app-id: io.github.hyppycamboyano.Taller
+runtime: org.kde.Platform
+runtime-version: '6.9'
+sdk: org.kde.Sdk
+command: taller
+rename-desktop-file: taller.desktop
+rename-icon: taller
+finish-args:
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+modules:
+  - name: libvterm
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUILD_SHARED_LIBS=ON
+    sources:
+      - type: archive
+        url: https://github.com/neovim/libvterm/archive/refs/tags/v0.3.3.tar.gz
+        sha256: 0babe3ab42c354925dadede90d352f054aa9c4ae6842ea803a20c9741e172e56
+  - name: taller
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DTALLER_BUILD_TESTS=OFF
+    sources:
+      - type: dir
+        path: ../..

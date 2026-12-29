@@ -22,6 +22,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextDocument>
+#include <QTextStream>
 #include <QUrl>
 
 namespace {
@@ -326,6 +327,69 @@ QVariantMap githubRepoMap(const QJsonObject &object, const QString &projectsDir)
     return repo;
 }
 
+QVariantMap defaultShortcuts() {
+    return {
+        {"save", "Ctrl+S"}, {"quit", "Ctrl+Q"}, {"refresh", "Ctrl+R"}, {"newFile", "Ctrl+N"},
+        {"openAgent", "Ctrl+O"}, {"agentFile", "Ctrl+Shift+O"}, {"terminal", "Ctrl+Shift+T"},
+        {"find", "Ctrl+F"}, {"replace", "Ctrl+H"}, {"findNext", "F3"}, {"quickOpen", "Ctrl+P"},
+        {"repoSearch", "Ctrl+Shift+F"}, {"settings", "Ctrl+,"}, {"split", "Ctrl+\\"},
+        {"commandPalette", "Ctrl+Shift+P"}, {"goToLine", "Ctrl+G"}, {"newProject", "Ctrl+Shift+N"},
+        {"github", "Ctrl+Shift+G"}
+    };
+}
+
+QStringList parseVersionParts(QString version) {
+    version = version.trimmed();
+    if (version.startsWith('v') || version.startsWith('V'))
+        version.remove(0, 1);
+    QStringList parts = version.split('.');
+    QStringList numeric;
+    for (const QString &part : parts) {
+        QString digits;
+        for (const QChar c : part) {
+            if (c.isDigit())
+                digits += c;
+            else
+                break;
+        }
+        numeric << digits;
+    }
+    return numeric;
+}
+
+bool versionNewer(const QString &candidate, const QString &current) {
+    const QStringList a = parseVersionParts(candidate);
+    const QStringList b = parseVersionParts(current);
+    const int count = qMax(a.size(), b.size());
+    for (int i = 0; i < count; ++i) {
+        const int left = a.value(i).toInt();
+        const int right = b.value(i).toInt();
+        if (left != right)
+            return left > right;
+    }
+    return false;
+}
+
+QString githubSlugFromRemote(const QString &remote) {
+    QString value = remote.trimmed();
+    if (value.startsWith("git@github.com:"))
+        value = value.mid(15);
+    else if (value.contains("github.com/"))
+        value = value.mid(value.indexOf("github.com/") + 11);
+    else
+        return {};
+    if (value.endsWith(".git"))
+        value.chop(4);
+    while (value.startsWith('/'))
+        value.remove(0, 1);
+    while (value.endsWith('/'))
+        value.chop(1);
+    const QStringList parts = value.split('/');
+    if (parts.size() < 2 || parts.at(0).isEmpty() || parts.at(1).isEmpty())
+        return {};
+    return parts.at(0) + "/" + parts.at(1);
+}
+
 } // namespace
 
 Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
@@ -348,6 +412,17 @@ Backend::Backend(const QString &repoPath, QObject *parent) : QObject(parent) {
     }
     m_repoPath = m_repoPath.isEmpty() ? QString() : expandHome(m_repoPath);
     m_repoName = m_repoPath.isEmpty() ? QString() : QFileInfo(m_repoPath).fileName();
+    m_shortcuts = defaultShortcuts();
+    if (m_settings) {
+        m_formatOnSave = m_settings->value("formatOnSave", false).toBool();
+        m_favoriteRepos = m_settings->value("favoriteRepos").toStringList();
+        m_recentProjects = m_settings->value("recentProjects").toStringList();
+        for (auto it = m_shortcuts.begin(); it != m_shortcuts.end(); ++it) {
+            const QString saved = m_settings->value("shortcut_" + it.key()).toString();
+            if (!saved.isEmpty())
+                it.value() = saved;
+        }
+    }
     loadRepoPrefs();
 
     // The repository is touched from outside too (a commit from opencode, a
@@ -574,6 +649,9 @@ QVariantMap Backend::savedUi() const {
     ui["changesHeight"] = 220;
     ui["splitView"] = false;
     ui["diffSideBySide"] = false;
+    ui["dockTab"] = 0;
+    ui["openTabs"] = QStringList{};
+    ui["agentModel"] = QString();
     if (m_settings) {
         m_settings->beginGroup("ui");
         for (auto it = ui.begin(); it != ui.end(); ++it) {
@@ -708,6 +786,7 @@ void Backend::updateDerivedFiles() {
             next << path;
     }
     m_scripts = next;
+    rebuildTasks();
 }
 
 void Backend::refresh() {
@@ -750,6 +829,7 @@ void Backend::refresh() {
             setMessage(trSource("No repository open."));
         else
             setMessage(trSource("Not a git repository: %1"), {m_repoPath});
+        refreshGitExtras();
         return;
     }
     watchRepo();
@@ -819,6 +899,7 @@ void Backend::refresh() {
             emit historyChanged();
         }
     });
+    refreshGitExtras();
 }
 
 void Backend::parseStatus(const QString &text) {
@@ -1375,6 +1456,7 @@ void Backend::openFile(const QString &path) {
     setMessage({});
     if (kind == "pdf")
         startPdfPreview();
+    runDiagnostics();
 }
 
 void Backend::clearCurrentFile() {
@@ -1445,18 +1527,19 @@ bool Backend::saveFile(const QString &text) {
         return false;
     }
     const QString full = m_repoPath + "/" + m_currentFile;
+    const QString finalText = m_formatOnSave ? formatText(m_currentFile, text) : text;
     QSaveFile file(full);
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) {
         setMessage(trSource("Could not save %1: %2"), {m_currentFile, file.errorString()});
         return false;
     }
-    const QByteArray data = text.toUtf8();
+    const QByteArray data = finalText.toUtf8();
     if (file.write(data) != data.size() || !file.commit()) {
         setMessage(trSource("Could not save %1: %2"), {m_currentFile, file.errorString()});
         return false;
     }
-    m_fileContent = text;
+    m_fileContent = finalText;
     discardDraft(m_currentFile);
     const QFileInfo info(full);
     m_diskStamp = QString::number(info.size()) + ":" + QString::number(info.lastModified().toMSecsSinceEpoch());
@@ -1465,6 +1548,7 @@ bool Backend::saveFile(const QString &text) {
     emit fileContentChanged();
     setMessage(trSource("Saved %1"), {m_currentFile});
     refresh();
+    runDiagnostics();
     return true;
 }
 
@@ -1885,6 +1969,7 @@ bool Backend::renameFile(const QString &oldPath, const QString &newPath) {
         else
             emit previewChanged();
     }
+    pushFileUndo({{"type", "rename"}, {"from", from}, {"to", to}});
     setMessage(trSource("Renamed %1 to %2"), {from, to});
     refresh();
     return true;
@@ -1903,10 +1988,16 @@ bool Backend::deleteFile(const QString &path) {
         setMessage(trSource("Could not read %1"), {clean});
         return false;
     }
+    QFile backup(full);
+    QByteArray content;
+    if (backup.open(QIODevice::ReadOnly))
+        content = backup.readAll();
+    backup.close();
     if (!QFile::remove(full)) {
         setMessage(trSource("Could not delete %1"), {clean});
         return false;
     }
+    pushFileUndo({{"type", "delete"}, {"path", clean}, {"content", content}});
     m_recentFiles.removeAll(clean);
     if (m_lastFile == clean)
         m_lastFile.clear();
@@ -2224,12 +2315,18 @@ void Backend::openAgent() {
     openAgentWithPrompt({});
 }
 
+QString Backend::agentPromptForFile() const {
+    if (m_currentFile.isEmpty())
+        return {};
+    return tr("Work on the file %1. Read it and help me with the changes I need.").arg(m_currentFile);
+}
+
 void Backend::openAgentWithFile() {
     if (m_currentFile.isEmpty()) {
         setMessage(trSource("No file is open."));
         return;
     }
-    openAgentWithPrompt(tr("Work on the file %1. Read it and help me with the changes I need.").arg(m_currentFile));
+    openAgentWithPrompt(agentPromptForFile());
 }
 
 void Backend::openAgentWithPrompt(const QString &prompt) {
@@ -2317,16 +2414,46 @@ void Backend::runScript(const QString &path) {
         setMessage(trSource("Could not run %1: %2 was not found in PATH."), {clean, interpreter});
         return;
     }
+    startTaskProcess(interpreter, {clean}, clean);
+}
 
+void Backend::runTask(const QString &id) {
+    if (m_scriptProcess) {
+        setMessage(trSource("A script is already running."));
+        return;
+    }
+    QVariantMap found;
+    for (const QVariant &value : m_tasks) {
+        const QVariantMap task = value.toMap();
+        if (task.value("id").toString() == id) {
+            found = task;
+            break;
+        }
+    }
+    if (found.isEmpty()) {
+        setMessage(trSource("Task not found: %1"), {id});
+        return;
+    }
+    const QString program = found.value("program").toString();
+    const QStringList args = found.value("args").toStringList();
+    const QString label = found.value("label").toString();
+    if (program.isEmpty() || QStandardPaths::findExecutable(program).isEmpty()) {
+        setMessage(trSource("Could not run %1: %2 was not found in PATH."), {label, program});
+        return;
+    }
+    startTaskProcess(program, args, label);
+}
+
+void Backend::startTaskProcess(const QString &program, const QStringList &args, const QString &label) {
     m_output.clear();
     m_scriptStopped = false;
     emit outputChanged();
     auto *process = new QProcess(this);
     auto *locker = new QEventLoopLocker;
     m_scriptProcess = process;
-    m_runningScript = clean;
+    m_runningScript = label;
     emit scriptChanged();
-    setMessage(trSource("Running %1…"), {clean});
+    setMessage(trSource("Running %1…"), {label});
 
     process->setWorkingDirectory(m_repoPath);
     process->setProcessChannelMode(QProcess::MergedChannels);
@@ -2358,7 +2485,7 @@ void Backend::runScript(const QString &path) {
             return;
         finishScript(process, locker, false, process->errorString());
     });
-    process->start(interpreter, {clean});
+    process->start(program, args);
 }
 
 void Backend::finishScript(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error) {
@@ -2460,6 +2587,23 @@ bool Backend::setRepoPath(const QString &path) {
     m_searchRunning = false;
     m_searchError.clear();
     closeCommit();
+    m_agentReviewActive = false;
+    m_agentBaselineFiles.clear();
+    m_agentBaselineAbsent.clear();
+    m_agentBaselineChanged.clear();
+    emit agentReviewChanged();
+    const bool recentChanged = clean != m_recentProjects.value(0);
+    if (recentChanged) {
+        m_recentProjects.removeAll(clean);
+        m_recentProjects.prepend(clean);
+        while (m_recentProjects.size() > 12)
+            m_recentProjects.removeLast();
+        if (m_settings) {
+            m_settings->setValue("recentProjects", m_recentProjects);
+            m_settings->sync();
+        }
+        emit recentProjectsChanged();
+    }
     if (m_settings) {
         m_settings->setValue("repoPath", clean);
         m_settings->sync();
@@ -2664,7 +2808,10 @@ void Backend::refreshGithubLocalState() {
             const QString name = repo.value("name").toString();
             const QString localPath = name.isEmpty() ? QString() : QDir(m_projectsDir).filePath(name);
             repo["localPath"] = localPath;
-            repo["cloned"] = !localPath.isEmpty() && QFileInfo::exists(localPath + "/.git");
+            const bool cloned = !localPath.isEmpty() && QFileInfo::exists(localPath + "/.git");
+            repo["cloned"] = cloned;
+            repo["dirty"] = cloned && localRepoDirty(repo.value("fullName").toString());
+            repo["favorite"] = m_favoriteRepos.contains(repo.value("fullName").toString());
             updated << repo;
         }
         m_githubRepos = updated;
@@ -2673,6 +2820,14 @@ void Backend::refreshGithubLocalState() {
 }
 
 void Backend::cloneRepository(const QString &fullName) {
+    cloneWithOptions(fullName, {}, false);
+}
+
+void Backend::cloneRepositoryWithOptions(const QString &fullName, const QString &branch, bool shallow) {
+    cloneWithOptions(fullName, branch.trimmed(), shallow);
+}
+
+void Backend::cloneWithOptions(const QString &fullName, const QString &branch, bool shallow) {
     if (m_cloneProcess) {
         setGithubError(trSource("A clone is already running."));
         return;
@@ -2730,20 +2885,50 @@ void Backend::cloneRepository(const QString &fullName) {
     m_cloneProcess = process;
     m_cloningRepo = fullName;
     m_cloningDest = dest;
+    m_cloningProgress = 0.0;
+    m_cloningStage.clear();
+    m_cloneCanceled = false;
+    m_cloneBranch = branch;
+    m_cloneShallow = shallow;
+    m_cloneUrl = cloneUrl;
+    m_cloneRequestedFullName = fullName;
+    m_lastCloneFullName = fullName;
+    m_lastCloneBranch = branch;
+    m_lastCloneShallow = shallow;
     m_cloneOutput.clear();
+    m_githubErrorSource.clear();
+    m_githubErrorArgs.clear();
     emit cloneChanged();
     process->setWorkingDirectory(m_projectsDir);
     process->setProcessChannelMode(QProcess::MergedChannels);
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert("GIT_TERMINAL_PROMPT", "0");
     process->setProcessEnvironment(environment);
-    connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
-        const QByteArray data = process->readAllStandardOutput();
-        if (!data.isEmpty()) {
-            m_cloneOutput += QString::fromUtf8(data);
-            if (m_cloneOutput.size() > 4000)
-                m_cloneOutput = m_cloneOutput.right(4000);
+    auto readProgress = [this](const QByteArray &data) {
+        if (data.isEmpty())
+            return;
+        m_cloneOutput += QString::fromUtf8(data);
+        if (m_cloneOutput.size() > 4000)
+            m_cloneOutput = m_cloneOutput.right(4000);
+        static const QRegularExpression progressRe(
+            QStringLiteral("(Receiving objects|Resolving deltas|Compressing objects|Counting objects):\\s+(\\d+)%"));
+        QRegularExpressionMatch match;
+        const QString text = QString::fromUtf8(data);
+        auto it = progressRe.globalMatch(text);
+        while (it.hasNext())
+            match = it.next();
+        if (match.hasMatch()) {
+            const double next = match.captured(2).toDouble() / 100.0;
+            const QString stage = match.captured(1);
+            if (next != m_cloningProgress || stage != m_cloningStage) {
+                m_cloningProgress = next;
+                m_cloningStage = stage;
+                emit cloneChanged();
+            }
         }
+    };
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, process, readProgress] {
+        readProgress(process->readAllStandardOutput());
     });
     connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, process, locker](int code, QProcess::ExitStatus status) {
@@ -2754,7 +2939,26 @@ void Backend::cloneRepository(const QString &fullName) {
             return;
         finishClone(process, locker, false, process->errorString());
     });
-    process->start("git", {"clone", "--", cloneUrl, dest});
+    QStringList args{"clone", "--progress"};
+    if (!branch.isEmpty())
+        args << "--branch" << branch;
+    if (shallow)
+        args << "--depth" << "1";
+    args << "--" << cloneUrl << dest;
+    process->start("git", args);
+}
+
+void Backend::cancelClone() {
+    if (!m_cloneProcess)
+        return;
+    m_cloneCanceled = true;
+    m_cloneProcess->kill();
+}
+
+void Backend::retryClone() {
+    if (m_lastCloneFullName.isEmpty() || m_cloneProcess)
+        return;
+    cloneWithOptions(m_lastCloneFullName, m_lastCloneBranch, m_lastCloneShallow);
 }
 
 void Backend::finishClone(QProcess *process, QEventLoopLocker *locker, bool ok, const QString &error) {
@@ -2762,6 +2966,7 @@ void Backend::finishClone(QProcess *process, QEventLoopLocker *locker, bool ok, 
         return;
     const QString fullName = m_cloningRepo;
     const QString dest = m_cloningDest;
+    const bool canceled = m_cloneCanceled;
     const QByteArray rest = process->readAllStandardOutput();
     if (!rest.isEmpty()) {
         m_cloneOutput += QString::fromUtf8(rest);
@@ -2771,12 +2976,23 @@ void Backend::finishClone(QProcess *process, QEventLoopLocker *locker, bool ok, 
     m_cloneProcess = nullptr;
     m_cloningRepo.clear();
     m_cloningDest.clear();
+    m_cloneCanceled = false;
+    m_cloningProgress = 0.0;
+    m_cloningStage.clear();
     delete locker;
     process->deleteLater();
     QString detail = error.trimmed();
     if (detail.isEmpty())
         detail = m_cloneOutput.trimmed();
     m_cloneOutput.clear();
+    if (canceled) {
+        if (QFileInfo::exists(dest))
+            QDir(dest).removeRecursively();
+        setGithubError(trSource("Clone canceled."));
+        emit cloneChanged();
+        emit cloneFinished(fullName, dest, false, githubError());
+        return;
+    }
     emit cloneChanged();
     if (ok) {
         refreshGithubLocalState();
@@ -2813,4 +3029,1525 @@ QString Backend::languageFor(const QString &path) const {
     if (suffix == "diff" || suffix == "patch")
         return "diff";
     return "text";
+}
+
+// ---------------------------------------------------------------- settings
+
+QString Backend::shortcut(const QString &action) const {
+    return m_shortcuts.value(action).toString();
+}
+
+void Backend::setShortcut(const QString &action, const QString &sequence) {
+    const QVariantMap defaults = defaultShortcuts();
+    if (!defaults.contains(action))
+        return;
+    QString clean = sequence.trimmed();
+    if (clean.isEmpty())
+        clean = defaults.value(action).toString();
+    if (m_shortcuts.value(action).toString() == clean)
+        return;
+    m_shortcuts[action] = clean;
+    if (m_settings) {
+        m_settings->setValue("shortcut_" + action, clean);
+        m_settings->sync();
+    }
+    emit shortcutsChanged();
+}
+
+void Backend::resetShortcuts() {
+    const QVariantMap defaults = defaultShortcuts();
+    if (m_shortcuts == defaults)
+        return;
+    m_shortcuts = defaults;
+    if (m_settings) {
+        for (auto it = defaults.begin(); it != defaults.end(); ++it)
+            m_settings->remove("shortcut_" + it.key());
+        m_settings->sync();
+    }
+    emit shortcutsChanged();
+}
+
+void Backend::setFormatOnSave(bool enabled) {
+    if (m_formatOnSave == enabled)
+        return;
+    m_formatOnSave = enabled;
+    if (m_settings) {
+        m_settings->setValue("formatOnSave", enabled);
+        m_settings->sync();
+    }
+    emit settingsChanged();
+}
+
+QString Backend::formatText(const QString &path, const QString &text) const {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    QString program;
+    QStringList args;
+    if (suffix == "c" || suffix == "cc" || suffix == "cpp" || suffix == "cxx" || suffix == "h"
+        || suffix == "hh" || suffix == "hpp" || suffix == "hxx") {
+        program = QStandardPaths::findExecutable("clang-format");
+        if (program.isEmpty())
+            return text;
+        args << ("--assume-filename=" + path);
+    } else if (suffix == "js" || suffix == "mjs" || suffix == "cjs" || suffix == "jsx" || suffix == "ts"
+               || suffix == "tsx" || suffix == "json" || suffix == "css" || suffix == "scss"
+               || suffix == "html" || suffix == "htm" || suffix == "md" || suffix == "markdown") {
+        program = QStandardPaths::findExecutable("prettier");
+        if (program.isEmpty())
+            return text;
+        args << "--stdin-filepath" << path;
+    } else if (suffix == "py") {
+        program = QStandardPaths::findExecutable("black");
+        if (program.isEmpty())
+            return text;
+        args << "-q" << "-";
+    } else if (suffix == "rs") {
+        program = QStandardPaths::findExecutable("rustfmt");
+        if (program.isEmpty())
+            return text;
+        args << "--emit" << "stdout";
+    } else if (suffix == "go") {
+        program = QStandardPaths::findExecutable("gofmt");
+        if (program.isEmpty())
+            return text;
+    } else {
+        return text;
+    }
+    QProcess process;
+    process.start(program, args);
+    if (!process.waitForStarted(800))
+        return text;
+    process.write(text.toUtf8());
+    process.closeWriteChannel();
+    if (!process.waitForFinished(3000)) {
+        process.kill();
+        process.waitForFinished(300);
+        return text;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+        return text;
+    const QString formatted = QString::fromUtf8(process.readAllStandardOutput());
+    return formatted.trimmed().isEmpty() ? text : formatted;
+}
+
+// ------------------------------------------------------------ tasks/wizard
+
+void Backend::rebuildTasks() {
+    QVariantList tasks;
+    QSet<QString> seen;
+    auto add = [&tasks, &seen](const QString &id, const QString &label, const QString &kind,
+                               const QString &program, const QStringList &args) {
+        if (id.isEmpty() || label.isEmpty() || seen.contains(id))
+            return;
+        seen.insert(id);
+        tasks << QVariantMap{{"id", id}, {"label", label}, {"kind", kind},
+                             {"program", program}, {"args", args}};
+    };
+    if (!validRepo()) {
+        if (!m_tasks.isEmpty()) {
+            m_tasks.clear();
+            emit tasksChanged();
+        }
+        return;
+    }
+
+    // package.json scripts.
+    QFile package(m_repoPath + "/package.json");
+    if (package.open(QIODevice::ReadOnly)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(package.readAll());
+        const QJsonObject scripts = doc.object().value("scripts").toObject();
+        for (auto it = scripts.begin(); it != scripts.end(); ++it) {
+            const QString name = it.key();
+            if (name.isEmpty())
+                continue;
+            add("npm:" + name, "npm run " + name, "npm", "npm", {"run", name});
+        }
+    }
+    // Makefile targets.
+    for (const QString &makefile : {QStringLiteral("Makefile"), QStringLiteral("makefile"),
+                                    QStringLiteral("GNUmakefile")}) {
+        QFile file(m_repoPath + "/" + makefile);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        static const QRegularExpression target(QStringLiteral("^([A-Za-z0-9][A-Za-z0-9_.-]*):(?!=)"));
+        int count = 0;
+        while (!file.atEnd() && count < 24) {
+            const QString line = QString::fromUtf8(file.readLine()).trimmed();
+            if (line.startsWith('#') || line.startsWith('\t'))
+                continue;
+            const QRegularExpressionMatch match = target.match(line);
+            if (!match.hasMatch())
+                continue;
+            const QString name = match.captured(1);
+            if (name == "Makefile" || name == "makefile")
+                continue;
+            add("make:" + name, "make " + name, "make", "make", {name});
+            ++count;
+        }
+        break;
+    }
+    if (QFileInfo::exists(m_repoPath + "/Cargo.toml")) {
+        add("cargo:build", "cargo build", "cargo", "cargo", {"build"});
+        add("cargo:test", "cargo test", "cargo", "cargo", {"test"});
+    }
+    if (QFileInfo::exists(m_repoPath + "/pyproject.toml")) {
+        add("pytest", "pytest", "python", "python3", {"-m", "pytest"});
+    }
+    if (tasks != m_tasks) {
+        m_tasks = tasks;
+        emit tasksChanged();
+    }
+}
+
+QStringList Backend::projectTemplates() const {
+    return {"empty", "web", "python", "node", "qt", "rust"};
+}
+
+bool Backend::createProject(const QString &parentDir, const QString &name, const QString &templateId) {
+    static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]*$"));
+    const QString projectName = name.trimmed();
+    if (!validName.match(projectName).hasMatch()) {
+        setMessage(trSource("Invalid project name: %1"), {name});
+        return false;
+    }
+    QString parent = parentDir.trimmed();
+    if (parent.isEmpty())
+        parent = m_projectsDir;
+    parent = expandHome(parent);
+    if (!QDir::isAbsolutePath(parent))
+        parent = QDir::cleanPath(QDir::homePath() + "/" + parent);
+    const QString dest = QDir(parent).filePath(projectName);
+    if (QFileInfo::exists(dest) && !QDir(dest).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).isEmpty()) {
+        setMessage(trSource("Folder already exists: %1"), {dest});
+        return false;
+    }
+    if (!QDir().mkpath(dest)) {
+        setMessage(trSource("Could not create folder: %1"), {dest});
+        return false;
+    }
+    auto writeFile = [&dest](const QString &path, const QString &content) {
+        const QString full = dest + "/" + path;
+        QDir().mkpath(QFileInfo(full).absolutePath());
+        QFile file(full);
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        file.write(content.toUtf8());
+        return true;
+    };
+    const QString kind = projectTemplates().contains(templateId) ? templateId : QStringLiteral("empty");
+    writeFile("README.md", "# " + projectName + "\n");
+    if (kind == "web") {
+        writeFile("index.html", "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+                  "  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+                  "  <title>" + projectName + "</title>\n  <link rel=\"stylesheet\" href=\"style.css\">\n"
+                  "</head>\n<body>\n  <h1>" + projectName + "</h1>\n  <script src=\"app.js\"></script>\n</body>\n</html>\n");
+        writeFile("style.css", "body {\n  font-family: sans-serif;\n  margin: 2rem;\n}\n");
+        writeFile("app.js", "console.log(\"" + projectName + "\");\n");
+    } else if (kind == "python") {
+        writeFile("main.py", "def main():\n    print(\"Hello from " + projectName + "\")\n\n\n"
+                  "if __name__ == \"__main__\":\n    main()\n");
+        writeFile("pyproject.toml", "[project]\nname = \"" + projectName + "\"\nversion = \"0.1.0\"\n"
+                  "requires-python = \">=3.10\"\n");
+    } else if (kind == "node") {
+        writeFile("package.json", "{\n  \"name\": \"" + projectName + "\",\n  \"version\": \"0.1.0\",\n"
+                  "  \"private\": true,\n  \"scripts\": {\n    \"start\": \"node index.js\"\n  }\n}\n");
+        writeFile("index.js", "console.log(\"" + projectName + "\");\n");
+    } else if (kind == "qt") {
+        writeFile("CMakeLists.txt", "cmake_minimum_required(VERSION 3.21)\nproject(" + projectName
+                  + " LANGUAGES CXX)\n\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_AUTOMOC ON)\n\n"
+                  "find_package(Qt6 REQUIRED COMPONENTS Widgets)\n\nadd_executable(" + projectName
+                  + " src/main.cpp)\ntarget_link_libraries(" + projectName + " PRIVATE Qt6::Widgets)\n");
+        writeFile("src/main.cpp", "#include <QApplication>\n#include <QLabel>\n\nint main(int argc, char **argv) {\n"
+                  "    QApplication app(argc, argv);\n    QLabel label(\"" + projectName + "\");\n"
+                  "    label.resize(320, 120);\n    label.show();\n    return app.exec();\n}\n");
+    } else if (kind == "rust") {
+        writeFile("Cargo.toml", "[package]\nname = \"" + projectName + "\"\nversion = \"0.1.0\"\n"
+                  "edition = \"2021\"\n");
+        writeFile("src/main.rs", "fn main() {\n    println!(\"Hello from " + projectName + "\");\n}\n");
+    }
+    QString git = QStandardPaths::findExecutable("git");
+    if (!git.isEmpty()) {
+        QProcess init;
+        init.setWorkingDirectory(dest);
+        init.start(git, {"init", "-q"});
+        init.waitForFinished(2000);
+    }
+    if (git.isEmpty() || !QFileInfo::exists(dest + "/.git")) {
+        setMessage(trSource("Created folder %1, but git could not initialize a repository."), {dest});
+        return false;
+    }
+    if (!setRepoPath(dest)) {
+        return false;
+    }
+    setMessage(trSource("Created project %1"), {projectName});
+    return true;
+}
+
+// ------------------------------------------------------------- diagnostics
+
+void Backend::finishDiagnostics() {
+    m_diagProcess = nullptr;
+    m_diagnosticsRunning = false;
+    emit diagnosticsChanged();
+}
+
+void Backend::runDiagnostics() {
+    const int generation = ++m_diagnosticsGeneration;
+    if (m_diagProcess) {
+        m_diagProcess->disconnect(this);
+        m_diagProcess->kill();
+        m_diagProcess->deleteLater();
+        m_diagProcess = nullptr;
+    }
+    m_diagnosticsRunning = false;
+    QVariantList base;
+    if (m_currentFile.isEmpty() || m_currentFileKind != "text" || !m_externalPath.isEmpty()) {
+        if (!m_diagnostics.isEmpty()) {
+            m_diagnostics.clear();
+            emit diagnosticsChanged();
+        }
+        return;
+    }
+    const QString full = m_repoPath + "/" + m_currentFile;
+
+    // Conflict markers are always worth showing, whatever the language.
+    QFile source(full);
+    QStringList contentLines;
+    if (source.open(QIODevice::ReadOnly)) {
+        const QString content = QString::fromUtf8(source.readAll());
+        contentLines = content.split('\n');
+        for (int i = 0; i < contentLines.size(); ++i) {
+            if (contentLines.at(i).startsWith("<<<<<<<")) {
+                base << QVariantMap{{"path", m_currentFile}, {"line", i + 1},
+                                    {"message", tr("Merge conflict marker")},
+                                    {"severity", "error"}, {"source", "conflict"}};
+            }
+        }
+    }
+
+    const QString suffix = QFileInfo(full).suffix().toLower();
+    if (suffix == "json") {
+        QJsonParseError error;
+        QJsonDocument::fromJson(source.isOpen() ? QByteArray() : QByteArray(), &error);
+        QFile jsonFile(full);
+        if (jsonFile.open(QIODevice::ReadOnly)) {
+            const QByteArray raw = jsonFile.readAll();
+            QJsonParseError parseError;
+            QJsonDocument::fromJson(raw, &parseError);
+            if (parseError.error != QJsonParseError::NoError) {
+                int line = 1;
+                const QByteArray before = raw.left(int(parseError.offset));
+                for (char c : before)
+                    if (c == '\n')
+                        ++line;
+                base << QVariantMap{{"path", m_currentFile}, {"line", line},
+                                    {"message", tr("Invalid JSON: %1").arg(parseError.errorString())},
+                                    {"severity", "error"}, {"source", "json"}};
+            }
+        }
+        m_diagnostics = base;
+        finishDiagnostics();
+        return;
+    }
+
+    QString program;
+    QStringList args;
+    if (suffix == "py") {
+        program = QStandardPaths::findExecutable("python3");
+        args = {"-m", "py_compile", full};
+    } else if (suffix == "js" || suffix == "mjs" || suffix == "cjs") {
+        program = QStandardPaths::findExecutable("node");
+        args = {"--check", full};
+    } else if (suffix == "sh" || suffix == "bash") {
+        program = QStandardPaths::findExecutable("bash");
+        args = {"-n", full};
+    }
+    if (program.isEmpty()) {
+        m_diagnostics = base;
+        finishDiagnostics();
+        return;
+    }
+    auto *process = new QProcess(this);
+    m_diagProcess = process;
+    m_diagnosticsRunning = true;
+    emit diagnosticsChanged();
+    auto handle = [this, generation, base, process, suffix](int code, QProcess::ExitStatus status,
+                                                             const QString &rawError) {
+        if (process == m_diagProcess) {
+            m_diagProcess = nullptr;
+            process->deleteLater();
+        }
+        if (generation != m_diagnosticsGeneration)
+            return;
+        QVariantList result = base;
+        const QString text = rawError.trimmed();
+        if (code != 0 || status != QProcess::NormalExit) {
+            bool matched = false;
+            if (suffix == "py") {
+                static const QRegularExpression where(QStringLiteral("line (\\d+)"));
+                static const QRegularExpression what(QStringLiteral("([A-Za-z_]+Error: .*)"));
+                const QRegularExpressionMatch w = where.match(text);
+                const QRegularExpressionMatch m = what.match(text);
+                if (w.hasMatch() || m.hasMatch()) {
+                    matched = true;
+                    result << QVariantMap{{"path", m_currentFile},
+                                          {"line", w.hasMatch() ? w.captured(1).toInt() : 1},
+                                          {"message", m.hasMatch() ? m.captured(1)
+                                                                   : text.split('\n').last().trimmed()},
+                                          {"severity", "error"}, {"source", "python"}};
+                }
+            } else if (suffix == "sh" || suffix == "bash") {
+                static const QRegularExpression where(QStringLiteral(": line (\\d+): (.*)"));
+                const QRegularExpressionMatch w = where.match(text);
+                if (w.hasMatch()) {
+                    matched = true;
+                    result << QVariantMap{{"path", m_currentFile}, {"line", w.captured(1).toInt()},
+                                          {"message", w.captured(2).trimmed()},
+                                          {"severity", "error"}, {"source", "bash"}};
+                }
+            } else {
+                static const QRegularExpression where(QStringLiteral(":(\\d+)\\n"));
+                static const QRegularExpression what(QStringLiteral("((?:SyntaxError|ReferenceError|TypeError): .*|Unexpected .*)"));
+                const QRegularExpressionMatch w = where.match(text);
+                const QRegularExpressionMatch m = what.match(text);
+                if (w.hasMatch() || m.hasMatch()) {
+                    matched = true;
+                    result << QVariantMap{{"path", m_currentFile},
+                                          {"line", w.hasMatch() ? w.captured(1).toInt() : 1},
+                                          {"message", m.hasMatch() ? m.captured(1)
+                                                                   : text.split('\n').last().trimmed()},
+                                          {"severity", "error"}, {"source", "node"}};
+                }
+            }
+            if (!matched && !text.isEmpty()) {
+                result << QVariantMap{{"path", m_currentFile}, {"line", 1},
+                                      {"message", text.split('\n').first().trimmed()},
+                                      {"severity", "error"}, {"source", suffix}};
+            }
+        }
+        m_diagnostics = result;
+        finishDiagnostics();
+    };
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [handle, process](int code, QProcess::ExitStatus status) {
+                handle(code, status, QString::fromUtf8(process->readAllStandardOutput()));
+            });
+    connect(process, &QProcess::errorOccurred, this, [handle, process](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            handle(-1, QProcess::CrashExit, process->errorString());
+    });
+    process->start(program, args);
+}
+
+// --------------------------------------------------------------- git extras
+
+void Backend::refreshGitExtras() {
+    if (!validRepo()) {
+        if (!m_stashes.isEmpty() || !m_remotes.isEmpty() || !m_tags.isEmpty()) {
+            m_stashes.clear();
+            m_remotes.clear();
+            m_tags.clear();
+            emit gitExtrasChanged();
+        }
+        return;
+    }
+    const int generation = m_generation;
+    runGit({"stash", "list"}, [this, generation](int code, const QByteArray &out, const QString &) {
+        if (generation != m_generation)
+            return;
+        QStringList list;
+        if (code == 0) {
+            for (const QString &line : QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts))
+                list << line.trimmed();
+        }
+        if (list != m_stashes) {
+            m_stashes = list;
+            emit gitExtrasChanged();
+        }
+    });
+    runGit({"remote"}, [this, generation](int code, const QByteArray &out, const QString &) {
+        if (generation != m_generation)
+            return;
+        QStringList list;
+        if (code == 0)
+            list = QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts);
+        list.sort();
+        if (list != m_remotes) {
+            m_remotes = list;
+            emit gitExtrasChanged();
+        }
+    });
+    runGit({"tag"}, [this, generation](int code, const QByteArray &out, const QString &) {
+        if (generation != m_generation)
+            return;
+        QStringList list;
+        if (code == 0) {
+            list = QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts);
+            list.sort();
+        }
+        if (list != m_tags) {
+            m_tags = list;
+            emit gitExtrasChanged();
+        }
+    });
+}
+
+void Backend::runGitWithInput(const QStringList &args, const QByteArray &input, GitDone done) {
+    auto *process = new QProcess(this);
+    process->setWorkingDirectory(m_repoPath);
+    auto *locker = new QEventLoopLocker;
+    ++m_busyCount;
+    emit busyChanged();
+    auto finish = [this, process, locker, done](int code, QProcess::ExitStatus status) {
+        const QByteArray out = process->readAllStandardOutput();
+        const QString err = QString::fromUtf8(process->readAllStandardError()).trimmed();
+        delete locker;
+        process->deleteLater();
+        if (--m_busyCount == 0)
+            emit busyChanged();
+        done(status == QProcess::NormalExit ? code : -1, out, err);
+    };
+    connect(process, &QProcess::started, this, [process, input] {
+        process->write(input);
+        process->closeWriteChannel();
+    });
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, finish);
+    connect(process, &QProcess::errorOccurred, this, [this, process, locker, done](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        delete locker;
+        process->deleteLater();
+        if (--m_busyCount == 0)
+            emit busyChanged();
+        done(-1, {}, QString::fromUtf8(trSource("Could not run git.")));
+    });
+    process->start("git", args);
+}
+
+static QStringList splitHunks(const QString &diff, QStringList *header)
+{
+    QStringList headerLines, hunks, current;
+    bool inHunks = false;
+    const QStringList lines = diff.split('\n');
+    for (const QString &line : lines) {
+        if (line.startsWith("@@")) {
+            if (inHunks && !current.isEmpty())
+                hunks << current.join('\n');
+            current.clear();
+            current << line;
+            inHunks = true;
+        } else if (inHunks) {
+            current << line;
+        } else {
+            headerLines << line;
+        }
+    }
+    if (inHunks && !current.isEmpty())
+        hunks << current.join('\n');
+    if (header)
+        *header = headerLines;
+    return hunks;
+}
+
+void Backend::stageHunk(const QString &path, int hunkIndex) {
+    if (!validRepo())
+        return;
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        setMessage(trSource("Invalid path: %1"), {path});
+        return;
+    }
+    runGit({"diff", "--no-color", "--", clean}, [this, clean, hunkIndex](int code, const QByteArray &out, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not stage the hunk: %1"), {err});
+            return;
+        }
+        QStringList header;
+        const QStringList hunks = splitHunks(QString::fromUtf8(out), &header);
+        if (hunkIndex < 0 || hunkIndex >= hunks.size()) {
+            setMessage(trSource("No changes in %1."), {clean});
+            return;
+        }
+        const QByteArray patch = (header.join('\n') + "\n" + hunks.at(hunkIndex) + "\n").toUtf8();
+        runGitWithInput({"apply", "--cached", "--whitespace=nowarn", "-"}, patch,
+                        [this, clean](int applyCode, const QByteArray &, const QString &applyErr) {
+                            if (applyCode != 0) {
+                                setMessage(trSource("Could not stage the hunk: %1"), {applyErr});
+                                return;
+                            }
+                            setMessage(trSource("Staged hunk in %1"), {clean});
+                            refresh();
+                        });
+    });
+}
+
+void Backend::unstageHunk(const QString &path, int hunkIndex) {
+    if (!validRepo())
+        return;
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        setMessage(trSource("Invalid path: %1"), {path});
+        return;
+    }
+    runGit({"diff", "--cached", "--no-color", "--", clean}, [this, clean, hunkIndex](int code, const QByteArray &out, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not unstage the hunk: %1"), {err});
+            return;
+        }
+        QStringList header;
+        const QStringList hunks = splitHunks(QString::fromUtf8(out), &header);
+        if (hunkIndex < 0 || hunkIndex >= hunks.size()) {
+            setMessage(trSource("No changes in %1."), {clean});
+            return;
+        }
+        const QByteArray patch = (header.join('\n') + "\n" + hunks.at(hunkIndex) + "\n").toUtf8();
+        runGitWithInput({"apply", "--cached", "--reverse", "--whitespace=nowarn", "-"}, patch,
+                        [this, clean](int applyCode, const QByteArray &, const QString &applyErr) {
+                            if (applyCode != 0) {
+                                setMessage(trSource("Could not unstage the hunk: %1"), {applyErr});
+                                return;
+                            }
+                            setMessage(trSource("Unstaged hunk in %1"), {clean});
+                            refresh();
+                        });
+    });
+}
+
+void Backend::stashSave(const QString &message) {
+    if (!validRepo())
+        return;
+    QStringList args{"stash", "push", "-u"};
+    const QString text = message.trimmed();
+    if (!text.isEmpty())
+        args << "-m" << text;
+    setMessage(trSource("Stashing changes…"));
+    runGit(args, [this](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not stash changes: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Changes stashed."));
+        refresh();
+    });
+}
+
+void Backend::stashPop(int index) {
+    if (!validRepo() || index < 0 || index > 999)
+        return;
+    runGit({"stash", "pop", QStringLiteral("stash@{%1}").arg(index)},
+           [this](int code, const QByteArray &, const QString &err) {
+               if (code != 0) {
+                   setMessage(trSource("Could not pop the stash: %1"), {err});
+                   return;
+               }
+               setMessage(trSource("Stash restored."));
+               if (!m_currentFile.isEmpty())
+                   reloadCurrent();
+               refresh();
+           });
+}
+
+void Backend::stashDrop(int index) {
+    if (!validRepo() || index < 0 || index > 999)
+        return;
+    runGit({"stash", "drop", QStringLiteral("stash@{%1}").arg(index)},
+           [this](int code, const QByteArray &, const QString &err) {
+               if (code != 0) {
+                   setMessage(trSource("Could not drop the stash: %1"), {err});
+                   return;
+               }
+               setMessage(trSource("Stash dropped."));
+               refresh();
+           });
+}
+
+void Backend::addRemote(const QString &name, const QString &url) {
+    static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]*$"));
+    const QString remoteName = name.trimmed();
+    const QString remoteUrl = url.trimmed();
+    if (!validRepo() || !validName.match(remoteName).hasMatch() || remoteUrl.isEmpty()
+        || remoteUrl.startsWith('-')) {
+        setMessage(trSource("Invalid remote name or URL."));
+        return;
+    }
+    runGit({"remote", "add", remoteName, remoteUrl}, [this, remoteName](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not add the remote: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Remote %1 added."), {remoteName});
+        refresh();
+    });
+}
+
+void Backend::removeRemote(const QString &name) {
+    if (!validRepo() || !m_remotes.contains(name))
+        return;
+    runGit({"remote", "remove", name}, [this, name](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not remove the remote: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Remote %1 removed."), {name});
+        refresh();
+    });
+}
+
+void Backend::createTag(const QString &name) {
+    const QString tag = name.trimmed();
+    if (!validRepo() || tag.isEmpty() || tag.startsWith('-') || tag.contains(' ')
+        || tag.contains('~') || tag.contains('^') || tag.contains(':')) {
+        setMessage(trSource("Invalid tag name: %1"), {name});
+        return;
+    }
+    runGit({"tag", tag}, [this, tag](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not create the tag: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Tag %1 created."), {tag});
+        refresh();
+    });
+}
+
+void Backend::deleteTag(const QString &name) {
+    if (!validRepo() || !m_tags.contains(name))
+        return;
+    runGit({"tag", "-d", name}, [this, name](int code, const QByteArray &, const QString &err) {
+        if (code != 0) {
+            setMessage(trSource("Could not delete the tag: %1"), {err});
+            return;
+        }
+        setMessage(trSource("Tag %1 deleted."), {name});
+        refresh();
+    });
+}
+
+void Backend::compareBranches(const QString &base, const QString &head) {
+    static const QRegularExpression validRef(QStringLiteral("^[A-Za-z0-9._/@-]+$"));
+    const QString from = base.trimmed();
+    const QString to = head.trimmed();
+    if (!validRepo() || !validRef.match(from).hasMatch() || !validRef.match(to).hasMatch()
+        || from.startsWith('-') || to.startsWith('-')) {
+        setMessage(trSource("Choose two branches to compare."));
+        return;
+    }
+    QVariantMap result{{"loading", true}, {"title", from + " → " + to}, {"base", from}, {"head", to},
+                       {"commits", ""}, {"stat", ""}, {"error", ""}};
+    m_branchCompare = result;
+    emit branchCompareChanged();
+    runGit({"log", "--oneline", "--no-color", from + ".." + to},
+           [this, result, from, to](int code, const QByteArray &out, const QString &err) {
+               if (code != 0) {
+                   QVariantMap failed = result;
+                   failed["loading"] = false;
+                   failed["error"] = err.isEmpty() ? tr("Could not compare the branches.") : err;
+                   m_branchCompare = failed;
+                   emit branchCompareChanged();
+                   return;
+               }
+               const QString commits = QString::fromUtf8(out).trimmed();
+               runGit({"diff", "--stat", "--no-color", from + "..." + to},
+                      [this, result, commits](int statCode, const QByteArray &statOut, const QString &) {
+                          QVariantMap done = result;
+                          done["loading"] = false;
+                          done["commits"] = commits;
+                          done["stat"] = statCode == 0 ? QString::fromUtf8(statOut).trimmed() : QString();
+                          m_branchCompare = done;
+                          emit branchCompareChanged();
+                      });
+           });
+}
+
+void Backend::loadConflictSides(const QString &path) {
+    QString clean;
+    if (!validRelativePath(path, &clean)) {
+        m_conflictSides.clear();
+        emit conflictSidesChanged();
+        return;
+    }
+    const QString text = conflictContent(clean);
+    QStringList oursLines, baseLines, theirsLines;
+    QStringList current;
+    enum Mode { Normal, Ours, Base, Theirs };
+    Mode mode = Normal;
+    bool hasBase = false;
+    const QStringList lines = text.split('\n');
+    for (const QString &line : lines) {
+        if (line.startsWith("<<<<<<<")) {
+            mode = Ours;
+            current.clear();
+        } else if (line.startsWith("|||||||") && mode == Ours) {
+            oursLines << current;
+            current.clear();
+            mode = Base;
+            hasBase = true;
+        } else if (line.startsWith("=======") && (mode == Ours || mode == Base)) {
+            if (mode == Ours)
+                oursLines << current;
+            else
+                baseLines << current;
+            current.clear();
+            mode = Theirs;
+        } else if (line.startsWith(">>>>>>>") && mode == Theirs) {
+            theirsLines << current;
+            current.clear();
+            mode = Normal;
+        } else {
+            if (mode == Ours)
+                current << line;
+            else if (mode == Base)
+                current << line;
+            else if (mode == Theirs)
+                current << line;
+            else {
+                oursLines << line;
+                baseLines << line;
+                theirsLines << line;
+            }
+        }
+    }
+    if (mode != Normal) {
+        oursLines << current;
+        theirsLines << current;
+    }
+    m_conflictSides = QVariantMap{{"path", clean},
+                                  {"ours", oursLines.join('\n')},
+                                  {"base", hasBase ? baseLines.join('\n') : QString()},
+                                  {"theirs", theirsLines.join('\n')}};
+    emit conflictSidesChanged();
+}
+
+QStringList Backend::commitMessageSuggestions() const {
+    QStringList out;
+    if (m_changedPaths.isEmpty())
+        return out;
+    QStringList names;
+    for (int i = 0; i < m_changedPaths.size() && i < 2; ++i)
+        names << QFileInfo(m_changedPaths.at(i)).fileName();
+    QString summary = names.join(", ");
+    if (m_changedPaths.size() > 2)
+        summary += QStringLiteral(", …");
+    bool allAdded = true, allDeleted = true;
+    for (const QVariant &value : m_changeList) {
+        const QString status = value.toMap().value("status").toString();
+        if (!(status == "A" || status == "??"))
+            allAdded = false;
+        if (status != "D")
+            allDeleted = false;
+    }
+    const QString verb = allAdded ? QStringLiteral("Add") : (allDeleted ? QStringLiteral("Delete") : QStringLiteral("Update"));
+    out << verb + " " + summary;
+    if (m_changedPaths.size() == 1)
+        out << QStringLiteral("Refine ") + summary;
+    else
+        out << QStringLiteral("Refactor ") + summary;
+    out << QStringLiteral("WIP: ") + summary;
+    return out;
+}
+
+void Backend::pushFileUndo(const QVariantMap &entry) {
+    m_fileUndo.append(entry);
+    while (m_fileUndo.size() > 12)
+        m_fileUndo.removeFirst();
+    emit fileUndoChanged();
+}
+
+QString Backend::fileUndoLabel() const {
+    if (m_fileUndo.isEmpty())
+        return {};
+    const QVariantMap entry = m_fileUndo.last();
+    if (entry.value("type").toString() == "delete")
+        return tr("Undo delete of %1").arg(entry.value("path").toString());
+    return tr("Undo rename of %1 to %2").arg(entry.value("from").toString(), entry.value("to").toString());
+}
+
+void Backend::undoFileOperation() {
+    if (m_fileUndo.isEmpty() || !validRepo())
+        return;
+    const QVariantMap entry = m_fileUndo.takeLast();
+    const QString type = entry.value("type").toString();
+    if (type == "delete") {
+        const QString path = entry.value("path").toString();
+        QString clean;
+        if (!validRelativePath(path, &clean)) {
+            emit fileUndoChanged();
+            return;
+        }
+        const QString full = m_repoPath + "/" + clean;
+        QDir().mkpath(QFileInfo(full).absolutePath());
+        QSaveFile file(full);
+        const QByteArray data = entry.value("content").toByteArray();
+        if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+            setMessage(trSource("Could not undo the file change."));
+            m_fileUndo.append(entry);
+            emit fileUndoChanged();
+            return;
+        }
+        setMessage(trSource("Undid delete of %1"), {clean});
+        if (m_currentFile.isEmpty())
+            openFile(clean);
+    } else if (type == "rename") {
+        const QString from = entry.value("from").toString();
+        const QString to = entry.value("to").toString();
+        const QString fromFull = m_repoPath + "/" + from;
+        const QString toFull = m_repoPath + "/" + to;
+        if (QFileInfo::exists(toFull) && !QFileInfo::exists(fromFull)) {
+            QDir().mkpath(QFileInfo(fromFull).absolutePath());
+            if (!QFile::rename(toFull, fromFull)) {
+                setMessage(trSource("Could not undo the file change."));
+                m_fileUndo.append(entry);
+                emit fileUndoChanged();
+                return;
+            }
+            for (QString &recent : m_recentFiles)
+                if (recent == to)
+                    recent = from;
+            if (m_lastFile == to)
+                m_lastFile = from;
+            persistRecent();
+            emit recentFilesChanged();
+            if (m_currentFile == to) {
+                m_currentFile = from;
+                m_currentFileUrl = QUrl::fromLocalFile(fromFull).toString();
+                ++m_fileRevision;
+                emit currentFileChanged();
+                if (m_currentFileKind == "pdf")
+                    startPdfPreview();
+                else
+                    emit previewChanged();
+            }
+            setMessage(trSource("Undid rename of %1 to %2"), {to, from});
+        }
+    }
+    emit fileUndoChanged();
+    refresh();
+}
+
+void Backend::showFileHistory(const QString &path) {
+    QString clean;
+    if (!validRelativePath(path, &clean) || !validRepo())
+        return;
+    const int generation = ++m_fileHistoryGeneration;
+    m_fileHistoryPath = clean;
+    emit fileHistoryChanged();
+    runGit({"log", "-n", "30", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar", "--", clean},
+           [this, generation, clean](int code, const QByteArray &out, const QString &) {
+               if (generation != m_fileHistoryGeneration)
+                   return;
+               QVariantList list;
+               if (code == 0) {
+                   for (const QString &line : QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts)) {
+                       const QStringList parts = line.split(QChar('\x1f'));
+                       if (parts.size() < 4)
+                           continue;
+                       list << QVariantMap{{"hash", parts.at(0)}, {"subject", parts.at(1)},
+                                           {"author", parts.at(2)}, {"date", parts.at(3)}};
+                   }
+               }
+               m_fileHistory = list;
+               m_fileHistoryPath = clean;
+               emit fileHistoryChanged();
+           });
+}
+
+int Backend::replaceInRepository(const QString &query, const QString &replacement, bool matchCase) {
+    if (!validRepo() || query.isEmpty())
+        return 0;
+    int total = 0;
+    int filesChanged = 0;
+    const QStringList files = m_files;
+    for (const QString &path : files) {
+        const QString full = m_repoPath + "/" + path;
+        QFile file(full);
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QByteArray raw = file.readAll();
+        file.close();
+        if (raw.contains('\0'))
+            continue;
+        const QString text = QString::fromUtf8(raw);
+        QString result;
+        result.reserve(text.size());
+        int count = 0;
+        if (matchCase) {
+            qsizetype from = 0;
+            for (;;) {
+                const qsizetype at = text.indexOf(query, from);
+                if (at < 0)
+                    break;
+                result += text.mid(from, at - from);
+                result += replacement;
+                from = at + query.size();
+                ++count;
+            }
+            result += text.mid(from);
+        } else {
+            const QString lowerText = text.toLower();
+            const QString lowerQuery = query.toLower();
+            qsizetype from = 0;
+            for (;;) {
+                const qsizetype at = lowerText.indexOf(lowerQuery, from);
+                if (at < 0)
+                    break;
+                result += text.mid(from, at - from);
+                result += replacement;
+                from = at + query.size();
+                ++count;
+            }
+            result += text.mid(from);
+        }
+        if (count == 0)
+            continue;
+        QSaveFile out(full);
+        out.setDirectWriteFallback(false);
+        if (!out.open(QIODevice::WriteOnly))
+            continue;
+        const QByteArray data = result.toUtf8();
+        if (out.write(data) != data.size() || !out.commit())
+            continue;
+        total += count;
+        ++filesChanged;
+        if (m_currentFile == path)
+            reloadCurrent();
+    }
+    if (total > 0) {
+        setMessage(trSource("Replaced %1 occurrences in %2 files"), {QString::number(total), QString::number(filesChanged)});
+        refresh();
+    } else {
+        setMessage(trSource("No matches to replace."));
+    }
+    return total;
+}
+
+// ------------------------------------------------------------- GitHub extras
+
+bool Backend::localRepoDirty(const QString &fullName) const {
+    QString localPath;
+    for (const QVariant &value : m_githubRepos) {
+        const QVariantMap repo = value.toMap();
+        if (repo.value("fullName").toString() == fullName) {
+            localPath = repo.value("localPath").toString();
+            break;
+        }
+    }
+    if (localPath.isEmpty()) {
+        const QString name = fullName.section('/', -1);
+        if (name.isEmpty())
+            return false;
+        localPath = QDir(m_projectsDir).filePath(name);
+    }
+    if (!QFileInfo::exists(localPath + "/.git"))
+        return false;
+    QProcess process;
+    process.setWorkingDirectory(localPath);
+    process.start("git", {"status", "--porcelain"});
+    if (!process.waitForFinished(700))
+        return false;
+    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0
+           && !process.readAllStandardOutput().trimmed().isEmpty();
+}
+
+void Backend::toggleFavorite(const QString &fullName) {
+    const QString name = fullName.trimmed();
+    if (name.isEmpty())
+        return;
+    if (m_favoriteRepos.contains(name))
+        m_favoriteRepos.removeAll(name);
+    else
+        m_favoriteRepos.prepend(name);
+    while (m_favoriteRepos.size() > 30)
+        m_favoriteRepos.removeLast();
+    if (m_settings) {
+        m_settings->setValue("favoriteRepos", m_favoriteRepos);
+        m_settings->sync();
+    }
+    emit favoritesChanged();
+    refreshGithubLocalState();
+}
+
+void Backend::publishRepository(const QString &description, bool isPrivate) {
+    if (m_publishing)
+        return;
+    if (!validRepo()) {
+        setGithubError(trSource("Open a git repository before publishing."));
+        emit operationFinished("publish", false);
+        return;
+    }
+    if (m_githubToken.isEmpty()) {
+        setGithubError(trSource("A token is required to publish to GitHub."));
+        emit operationFinished("publish", false);
+        return;
+    }
+    if (m_repoName.isEmpty()) {
+        setGithubError(trSource("The repository has no name."));
+        emit operationFinished("publish", false);
+        return;
+    }
+    m_publishing = true;
+    m_publishStatus = tr("Creating repository on GitHub…");
+    emit publishChanged();
+    QJsonObject payload;
+    payload["name"] = m_repoName;
+    payload["description"] = description.trimmed();
+    payload["private"] = isPrivate;
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    QNetworkRequest request = githubRequest(QUrl(githubApiBase() + "/user/repos"), m_githubToken);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QNetworkReply *reply = network()->post(request, body);
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray response = reply->readAll();
+        const QJsonObject object = QJsonDocument::fromJson(response).object();
+        if (status != 200 && status != 201) {
+            QString detail = object.value("message").toString();
+            if (detail.isEmpty())
+                detail = reply->errorString();
+            if (status == 401 || status == 403)
+                setGithubError(trSource("GitHub rejected the token."));
+            else
+                setGithubError(trSource("GitHub could not create the repository: %1"), {detail});
+            m_publishing = false;
+            m_publishStatus.clear();
+            emit publishChanged();
+            emit operationFinished("publish", false);
+            return;
+        }
+        const QString cloneUrl = object.value("clone_url").toString();
+        const QString htmlUrl = object.value("html_url").toString();
+        if (cloneUrl.isEmpty()) {
+            setGithubError(trSource("GitHub returned an unexpected response."));
+            m_publishing = false;
+            m_publishStatus.clear();
+            emit publishChanged();
+            emit operationFinished("publish", false);
+            return;
+        }
+        m_publishStatus = tr("Pushing to GitHub…");
+        emit publishChanged();
+        auto push = [this, cloneUrl, htmlUrl]() {
+            setMessage(trSource("Pushing to GitHub…"));
+            runGit({"push", "-u", "origin", "HEAD"}, [this, htmlUrl](int code, const QByteArray &, const QString &err) {
+                m_publishing = false;
+                if (code != 0) {
+                    m_publishStatus.clear();
+                    setMessage(trSource("Could not push to GitHub: %1"), {err});
+                    emit publishChanged();
+                    emit operationFinished("publish", false);
+                    return;
+                }
+                m_publishStatus = tr("Published at %1").arg(htmlUrl);
+                setMessage(trSource("Published at %1"), {htmlUrl});
+                emit publishChanged();
+                emit operationFinished("publish", true);
+                refresh();
+            });
+        };
+        runGit({"remote", "add", "origin", cloneUrl}, [this, cloneUrl, push](int code, const QByteArray &, const QString &) {
+            if (code == 0) {
+                push();
+                return;
+            }
+            runGit({"remote", "set-url", "origin", cloneUrl}, [this, push](int setCode, const QByteArray &, const QString &err) {
+                if (setCode != 0) {
+                    m_publishing = false;
+                    m_publishStatus.clear();
+                    setMessage(trSource("Could not add the remote: %1"), {err});
+                    emit publishChanged();
+                    emit operationFinished("publish", false);
+                    return;
+                }
+                push();
+            });
+        });
+    });
+}
+
+bool Backend::detectGithubAuth() {
+    QString token = qEnvironmentVariable("GITHUB_TOKEN").trimmed();
+    if (token.isEmpty())
+        token = qEnvironmentVariable("GH_TOKEN").trimmed();
+    if (token.isEmpty()) {
+        const QString gh = QStandardPaths::findExecutable("gh");
+        if (!gh.isEmpty()) {
+            QProcess process;
+            process.start(gh, {"auth", "token"});
+            if (process.waitForFinished(2500) && process.exitStatus() == QProcess::NormalExit
+                && process.exitCode() == 0)
+                token = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+        }
+    }
+    if (token.isEmpty()) {
+        setGithubError(trSource("No GitHub token found. Install gh and run gh auth login, or paste a token."));
+        return false;
+    }
+    m_githubToken = token;
+    if (m_settings) {
+        m_settings->setValue("githubToken", m_githubToken);
+        m_settings->sync();
+    }
+    m_githubErrorSource.clear();
+    m_githubErrorArgs.clear();
+    setMessage(trSource("GitHub token detected."));
+    emit githubChanged();
+    return true;
+}
+
+void Backend::githubGetJson(const QString &endpoint, int generation,
+                            const std::function<void(int, const QJsonObject &, const QJsonArray &, const QString &)> &done) {
+    QNetworkReply *reply = network()->get(githubRequest(QUrl(githubApiBase() + endpoint), m_githubToken));
+    connect(reply, &QNetworkReply::finished, this, [reply, generation, done] {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+        QString error;
+        if (status < 200 || status >= 300) {
+            error = document.object().value("message").toString();
+            if (error.isEmpty())
+                error = status == 401 ? QStringLiteral("GitHub rejected the token.")
+                                      : QStringLiteral("HTTP %1").arg(status);
+        } else if (parseError.error != QJsonParseError::NoError) {
+            error = QStringLiteral("GitHub returned an unexpected response.");
+        }
+        done(status, document.object(), document.array(), error);
+    });
+    Q_UNUSED(generation);
+}
+
+void Backend::fetchGithubActivity() {
+    const int generation = ++m_githubActivityGeneration;
+    QVariantMap activity;
+    activity["loading"] = true;
+    activity["error"] = "";
+    activity["notifications"] = QVariantList{};
+    activity["issues"] = QVariantList{};
+    activity["pulls"] = QVariantList{};
+    activity["actions"] = QVariantList{};
+    m_githubActivity = activity;
+    m_githubActivityPending = 0;
+    emit githubActivityChanged();
+    const QString user = m_githubUser.trimmed();
+    if (user.isEmpty()) {
+        activity["loading"] = false;
+        activity["error"] = tr("Write a GitHub user first.");
+        m_githubActivity = activity;
+        emit githubActivityChanged();
+        return;
+    }
+    auto finishOne = [this, generation]() {
+        if (generation != m_githubActivityGeneration)
+            return;
+        if (m_githubActivityPending > 0)
+            --m_githubActivityPending;
+        if (m_githubActivityPending == 0) {
+            QVariantMap done = m_githubActivity;
+            done["loading"] = false;
+            m_githubActivity = done;
+            emit githubActivityChanged();
+        }
+    };
+    auto fail = [this, generation, finishOne](const QString &error) {
+        if (generation != m_githubActivityGeneration)
+            return;
+        QVariantMap act = m_githubActivity;
+        const QString current = act.value("error").toString();
+        if (current.isEmpty())
+            act["error"] = tr("Could not load GitHub activity: %1").arg(error);
+        m_githubActivity = act;
+        finishOne();
+    };
+    auto storeList = [this, generation](const QString &key, const QVariantList &list) {
+        if (generation != m_githubActivityGeneration)
+            return;
+        QVariantMap act = m_githubActivity;
+        act[key] = list;
+        m_githubActivity = act;
+    };
+    auto parseSearch = [](const QJsonArray &array) {
+        QVariantList list;
+        for (const QJsonValue &value : array) {
+            const QJsonObject item = value.toObject();
+            const QString repoUrl = item.value("repository_url").toString();
+            QString repo;
+            const int marker = repoUrl.indexOf("/repos/");
+            if (marker >= 0)
+                repo = repoUrl.mid(marker + 7);
+            list << QVariantMap{{"title", item.value("title").toString()},
+                                {"number", item.value("number").toInt()},
+                                {"url", item.value("html_url").toString()},
+                                {"repo", repo},
+                                {"state", item.value("state").toString()},
+                                {"updatedAt", item.value("updated_at").toString().left(10)}};
+        }
+        return list;
+    };
+
+    ++m_githubActivityPending;
+    githubGetJson("/search/issues?q=" + QString::fromLatin1(QUrl::toPercentEncoding("author:" + user + " type:issue state:open"))
+                  + "&per_page=20", generation,
+                  [generation, this, storeList, parseSearch, fail, finishOne](int, const QJsonObject &object, const QJsonArray &, const QString &error) {
+                      if (generation != m_githubActivityGeneration)
+                          return;
+                      if (!error.isEmpty())
+                          fail(error);
+                      else
+                          storeList("issues", parseSearch(object.value("items").toArray()));
+                      finishOne();
+                  });
+    ++m_githubActivityPending;
+    githubGetJson("/search/issues?q=" + QString::fromLatin1(QUrl::toPercentEncoding("author:" + user + " type:pr state:open"))
+                  + "&per_page=20", generation,
+                  [generation, this, storeList, parseSearch, fail, finishOne](int, const QJsonObject &object, const QJsonArray &, const QString &error) {
+                      if (generation != m_githubActivityGeneration)
+                          return;
+                      if (!error.isEmpty())
+                          fail(error);
+                      else
+                          storeList("pulls", parseSearch(object.value("items").toArray()));
+                      finishOne();
+                  });
+    if (!m_githubToken.isEmpty()) {
+        ++m_githubActivityPending;
+        githubGetJson("/notifications?all=false&per_page=30", generation,
+                      [generation, this, storeList, fail, finishOne](int, const QJsonObject &, const QJsonArray &array, const QString &error) {
+                          if (generation != m_githubActivityGeneration)
+                              return;
+                          if (!error.isEmpty()) {
+                              fail(error);
+                              finishOne();
+                              return;
+                          }
+                          QVariantList list;
+                          for (const QJsonValue &value : array) {
+                              const QJsonObject item = value.toObject();
+                              const QJsonObject repo = item.value("repository").toObject();
+                              const QJsonObject subject = item.value("subject").toObject();
+                              list << QVariantMap{{"title", subject.value("title").toString()},
+                                                  {"type", item.value("type").toString()},
+                                                  {"reason", item.value("reason").toString()},
+                                                  {"repo", repo.value("full_name").toString()},
+                                                  {"url", repo.value("html_url").toString()},
+                                                  {"updatedAt", item.value("updated_at").toString().left(10)}};
+                          }
+                          storeList("notifications", list);
+                          finishOne();
+                      });
+    }
+    QString slug;
+    if (validRepo()) {
+        QProcess remote;
+        remote.setWorkingDirectory(m_repoPath);
+        remote.start("git", {"config", "--get", "remote.origin.url"});
+        if (remote.waitForFinished(700) && remote.exitCode() == 0)
+            slug = githubSlugFromRemote(QString::fromUtf8(remote.readAllStandardOutput()));
+    }
+    if (slug.isEmpty() && !m_githubRepos.isEmpty())
+        slug = m_githubRepos.first().toMap().value("fullName").toString();
+    if (!slug.isEmpty()) {
+        ++m_githubActivityPending;
+        githubGetJson("/repos/" + slug + "/actions/runs?per_page=5", generation,
+                      [generation, this, storeList, fail, finishOne](int, const QJsonObject &object, const QJsonArray &, const QString &error) {
+                          if (generation != m_githubActivityGeneration)
+                              return;
+                          if (!error.isEmpty()) {
+                              fail(error);
+                              finishOne();
+                              return;
+                          }
+                          QVariantList list;
+                          const QJsonArray runs = object.value("workflow_runs").toArray();
+                          for (const QJsonValue &value : runs) {
+                              const QJsonObject run = value.toObject();
+                              list << QVariantMap{{"name", run.value("name").toString()},
+                                                  {"title", run.value("display_title").toString()},
+                                                  {"status", run.value("status").toString()},
+                                                  {"conclusion", run.value("conclusion").toString()},
+                                                  {"branch", run.value("head_branch").toString()},
+                                                  {"url", run.value("html_url").toString()},
+                                                  {"updatedAt", run.value("updated_at").toString().left(10)}};
+                          }
+                          storeList("actions", list);
+                          finishOne();
+                      });
+    }
+    if (m_githubActivityPending == 0) {
+        QVariantMap done = m_githubActivity;
+        done["loading"] = false;
+        m_githubActivity = done;
+        emit githubActivityChanged();
+    }
+}
+
+void Backend::searchGithub(const QString &query) {
+    const QString term = query.trimmed();
+    const int generation = ++m_githubSearchGeneration;
+    QVariantMap act = m_githubActivity;
+    act["searchQuery"] = term;
+    act["searchLoading"] = !term.isEmpty();
+    act["searchError"] = "";
+    if (term.isEmpty())
+        act["searchResults"] = QVariantList{};
+    m_githubActivity = act;
+    emit githubActivityChanged();
+    if (term.isEmpty())
+        return;
+    const QString endpoint = "/search/repositories?q=" + QString::fromLatin1(QUrl::toPercentEncoding(term))
+                             + "&per_page=30";
+    QNetworkReply *reply = network()->get(githubRequest(QUrl(githubApiBase() + endpoint), m_githubToken));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation] {
+        reply->deleteLater();
+        if (generation != m_githubSearchGeneration)
+            return;
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+        QVariantMap act = m_githubActivity;
+        act["searchLoading"] = false;
+        if (status != 200) {
+            QString detail = document.object().value("message").toString();
+            if (detail.isEmpty())
+                detail = reply->errorString();
+            act["searchError"] = tr("Could not search GitHub: %1").arg(detail);
+            act["searchResults"] = QVariantList{};
+        } else {
+            QVariantList results;
+            const QJsonArray items = document.object().value("items").toArray();
+            for (const QJsonValue &value : items) {
+                QVariantMap repo = githubRepoMap(value.toObject(), m_projectsDir);
+                repo["favorite"] = m_favoriteRepos.contains(repo.value("fullName").toString());
+                repo["dirty"] = localRepoDirty(repo.value("fullName").toString());
+                results << repo;
+            }
+            act["searchResults"] = results;
+        }
+        m_githubActivity = act;
+        emit githubActivityChanged();
+    });
+}
+
+void Backend::checkForUpdates(bool force) {
+    if (m_updateInfo.value("checking").toBool())
+        return;
+    if (!force && m_updateInfo.value("checked").toBool())
+        return;
+    const int generation = ++m_updateGeneration;
+    m_updateInfo = QVariantMap{{"checking", true}, {"checked", false}, {"available", false},
+                               {"latest", m_updateInfo.value("latest")}, {"url", m_updateInfo.value("url")},
+                               {"error", ""}};
+    emit updateChanged();
+    QNetworkReply *reply = network()->get(githubRequest(
+        QUrl(githubApiBase() + "/repos/Hyppycamboyano/Taller/releases/latest"), {}));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation] {
+        reply->deleteLater();
+        if (generation != m_updateGeneration)
+            return;
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QJsonObject object = QJsonDocument::fromJson(reply->readAll()).object();
+        QVariantMap info{{"checking", false}, {"checked", true}, {"available", false},
+                         {"latest", ""}, {"url", ""}, {"error", ""}};
+        if (status != 200) {
+            info["error"] = tr("Could not check for updates: %1")
+                                .arg(reply->errorString().isEmpty() ? QStringLiteral("HTTP %1").arg(status)
+                                                                    : reply->errorString());
+        } else {
+            const QString tag = object.value("tag_name").toString();
+            info["latest"] = tag;
+            info["url"] = object.value("html_url").toString();
+            info["available"] = versionNewer(tag, appVersion());
+        }
+        m_updateInfo = info;
+        emit updateChanged();
+    });
+}
+
+QString Backend::appVersion() const {
+    return QCoreApplication::applicationVersion().isEmpty()
+               ? QStringLiteral("0.6.0")
+               : QCoreApplication::applicationVersion();
+}
+
+// ------------------------------------------------------------ agent review
+
+void Backend::beginAgentReview() {
+    if (!validRepo())
+        return;
+    m_agentBaselineFiles.clear();
+    m_agentBaselineAbsent.clear();
+    m_agentBaselineChanged = m_changedPaths;
+    for (const QString &path : m_agentBaselineChanged) {
+        const QString full = m_repoPath + "/" + path;
+        QFile file(full);
+        if (file.open(QIODevice::ReadOnly))
+            m_agentBaselineFiles.insert(path, file.readAll());
+        else
+            m_agentBaselineAbsent.insert(path);
+    }
+    m_agentReviewActive = true;
+    emit agentReviewChanged();
+}
+
+QStringList Backend::agentChangedPaths() const {
+    return m_changedPaths;
+}
+
+void Backend::acceptAgentChanges() {
+    if (!m_agentReviewActive)
+        return;
+    m_agentReviewActive = false;
+    m_agentBaselineFiles.clear();
+    m_agentBaselineAbsent.clear();
+    m_agentBaselineChanged.clear();
+    setMessage(trSource("Kept opencode changes."));
+    emit agentReviewChanged();
+}
+
+void Backend::discardAgentChanges() {
+    if (!m_agentReviewActive)
+        return;
+    const QSet<QString> baseline = QSet<QString>(m_agentBaselineChanged.begin(), m_agentBaselineChanged.end());
+    const QStringList currentChanged = m_changedPaths;
+    const QStringList currentUntracked = m_untrackedPaths;
+    QProcess reset;
+    reset.setWorkingDirectory(m_repoPath);
+    reset.start("git", {"checkout", "--", "."});
+    reset.waitForFinished(2000);
+    for (auto it = m_agentBaselineFiles.begin(); it != m_agentBaselineFiles.end(); ++it) {
+        const QString full = m_repoPath + "/" + it.key();
+        QDir().mkpath(QFileInfo(full).absolutePath());
+        QSaveFile file(full);
+        if (file.open(QIODevice::WriteOnly)) {
+            file.write(it.value());
+            file.commit();
+        }
+    }
+    for (const QString &path : m_agentBaselineAbsent) {
+        const QString full = m_repoPath + "/" + path;
+        if (QFileInfo::exists(full))
+            QFile::remove(full);
+    }
+    for (const QString &path : currentUntracked) {
+        if (baseline.contains(path))
+            continue;
+        const QString full = m_repoPath + "/" + path;
+        if (QFileInfo::exists(full))
+            QFile::remove(full);
+    }
+    for (const QString &path : currentChanged) {
+        if (baseline.contains(path))
+            continue;
+        // Tracked files changed by the agent were reset above; directories left
+        // empty by removed untracked files are harmless.
+        Q_UNUSED(path);
+    }
+    m_agentReviewActive = false;
+    m_agentBaselineFiles.clear();
+    m_agentBaselineAbsent.clear();
+    m_agentBaselineChanged.clear();
+    setMessage(trSource("Discarded opencode changes."));
+    emit agentReviewChanged();
+    if (!m_currentFile.isEmpty())
+        reloadCurrent();
+    refresh();
 }

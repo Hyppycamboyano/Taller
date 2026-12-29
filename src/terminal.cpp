@@ -1,0 +1,446 @@
+#include "terminal.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSocketNotifier>
+#include <QStandardPaths>
+#include <QTimer>
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <pty.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+#include <vterm.h>
+
+struct TerminalCallbacks {
+    static int damage(VTermRect, void *user) {
+        static_cast<TerminalSession *>(user)->m_dirty = true;
+        return 1;
+    }
+    static int setTermProp(VTermProp prop, VTermValue *value, void *user) {
+        auto *self = static_cast<TerminalSession *>(user);
+        if (prop == VTERM_PROP_TITLE && value && value->string.str) {
+            self->setTitle(QString::fromUtf8(value->string.str, int(value->string.len)).trimmed());
+        } else if (prop == VTERM_PROP_CURSORVISIBLE && value) {
+            const bool visible = value->boolean != 0;
+            if (visible != self->m_cursorVisible) {
+                self->m_cursorVisible = visible;
+                emit self->changed();
+            }
+        }
+        return 1;
+    }
+    static const VTermScreenCallbacks callbacks;
+};
+
+const VTermScreenCallbacks TerminalCallbacks::callbacks = {
+    &TerminalCallbacks::damage,
+    nullptr,
+    nullptr,
+    &TerminalCallbacks::setTermProp,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+TerminalSession::TerminalSession(QObject *parent) : QObject(parent) {
+    m_exitTimer = new QTimer(this);
+    m_exitTimer->setInterval(250);
+    connect(m_exitTimer, &QTimer::timeout, this, [this] {
+        if (!m_running || m_pid <= 0)
+            return;
+        int status = 0;
+        const pid_t result = waitpid(pid_t(m_pid), &status, WNOHANG);
+        if (result == pid_t(m_pid)) {
+            m_pid = -1;
+            readOutput();
+            setRunning(false);
+        }
+    });
+}
+
+TerminalSession::~TerminalSession() {
+    stop();
+}
+
+void TerminalSession::setRunning(bool running, const QString &error) {
+    const bool changedRunning = running != m_running;
+    const bool changedError = error != m_error;
+    m_running = running;
+    m_error = error;
+    if (running)
+        m_exitTimer->start();
+    else
+        m_exitTimer->stop();
+    if (changedRunning || changedError)
+        emit runningChanged();
+}
+
+void TerminalSession::setTitle(const QString &title) {
+    if (title == m_title)
+        return;
+    m_title = title;
+    emit titleChanged();
+}
+
+void TerminalSession::closeFd() {
+    if (m_notifier) {
+        m_notifier->setEnabled(false);
+        m_notifier->deleteLater();
+        m_notifier = nullptr;
+    }
+    if (m_fd >= 0) {
+        ::close(m_fd);
+        m_fd = -1;
+    }
+}
+
+void TerminalSession::applySize(int cols, int rows) {
+    cols = qBound(20, cols, 400);
+    rows = qBound(5, rows, 200);
+    if (cols == m_cols && rows == m_rows && m_vt)
+        return;
+    m_cols = cols;
+    m_rows = rows;
+    if (m_vt)
+        vterm_set_size(m_vt, rows, cols);
+    if (m_fd >= 0) {
+        struct winsize size {};
+        size.ws_col = ushort(cols);
+        size.ws_row = ushort(rows);
+        ioctl(m_fd, TIOCSWINSZ, &size);
+    }
+    emit changed();
+}
+
+bool TerminalSession::startProcess(const QString &workingDir, const QString &program,
+                                   const QStringList &args, bool shell, int cols, int rows) {
+    stop();
+    m_workingDir = workingDir;
+    m_program = program;
+    m_args = args;
+    m_shell = shell;
+    m_error.clear();
+    m_title.clear();
+    m_text.clear();
+    m_cursorRow = 0;
+    m_cursorCol = 0;
+    m_cursorVisible = true;
+
+    if (m_vt) {
+        vterm_free(m_vt);
+        m_vt = nullptr;
+        m_screen = nullptr;
+    }
+    cols = qBound(20, cols, 400);
+    rows = qBound(5, rows, 200);
+    m_cols = cols;
+    m_rows = rows;
+    m_vt = vterm_new(rows, cols);
+    if (!m_vt) {
+        setRunning(false, tr("Could not create the terminal."));
+        return false;
+    }
+    vterm_set_utf8(m_vt, 1);
+    m_screen = vterm_obtain_screen(m_vt);
+    vterm_screen_set_callbacks(m_screen, &TerminalCallbacks::callbacks, this);
+    vterm_screen_enable_altscreen(m_screen, 1);
+    vterm_screen_reset(m_screen, 1);
+
+    QString executable = program;
+    if (shell) {
+        const QByteArray envShell = qgetenv("SHELL");
+        executable = envShell.isEmpty() ? QStringLiteral("/bin/bash") : QString::fromLocal8Bit(envShell);
+        if (!QFileInfo::exists(executable))
+            executable = QStandardPaths::findExecutable("bash");
+        if (executable.isEmpty())
+            executable = QStringLiteral("/bin/sh");
+    } else if (!program.contains('/')) {
+        const QString found = QStandardPaths::findExecutable(program);
+        if (!found.isEmpty())
+            executable = found;
+    }
+    if (!QFileInfo(workingDir).isDir()) {
+        setRunning(false, tr("The folder does not exist: %1").arg(workingDir));
+        return false;
+    }
+
+    struct winsize size {};
+    size.ws_col = ushort(cols);
+    size.ws_row = ushort(rows);
+    int master = -1;
+    const pid_t pid = forkpty(&master, nullptr, nullptr, &size);
+    if (pid < 0) {
+        setRunning(false, tr("Could not start the terminal: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+        return false;
+    }
+    if (pid == 0) {
+        if (!workingDir.isEmpty() && chdir(QFile::encodeName(workingDir).constData()) != 0)
+            _exit(126);
+        qputenv("TERM", "xterm-256color");
+        qputenv("COLORTERM", "truecolor");
+        qunsetenv("QML2_IMPORT_PATH");
+        QByteArray exe = QFile::encodeName(executable);
+        QList<QByteArray> encoded;
+        encoded << exe;
+        if (shell)
+            encoded << "-l";
+        for (const QString &arg : args)
+            encoded << arg.toUtf8();
+        QVector<char *> argv;
+        for (QByteArray &item : encoded)
+            argv << item.data();
+        argv << nullptr;
+        execv(exe.constData(), argv.data());
+        _exit(127);
+    }
+
+    m_fd = master;
+    m_pid = pid;
+    const int flags = fcntl(m_fd, F_GETFL, 0);
+    fcntl(m_fd, F_SETFL, flags | O_NONBLOCK);
+    m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+    connect(m_notifier, &QSocketNotifier::activated, this, [this] { readOutput(); });
+    setRunning(true);
+    refresh();
+    return true;
+}
+
+void TerminalSession::startShell(const QString &workingDir, int cols, int rows) {
+    startProcess(workingDir, QStringLiteral("bash"), {}, true, cols, rows);
+}
+
+void TerminalSession::startCommand(const QString &workingDir, const QString &program,
+                                   const QStringList &args, int cols, int rows) {
+    startProcess(workingDir, program, args, false, cols, rows);
+}
+
+void TerminalSession::readOutput() {
+    if (m_fd < 0 || !m_vt)
+        return;
+    bool eof = false;
+    for (;;) {
+        char buffer[8192];
+        const ssize_t count = ::read(m_fd, buffer, sizeof(buffer));
+        if (count > 0) {
+            vterm_input_write(m_vt, buffer, size_t(count));
+            m_dirty = true;
+            continue;
+        }
+        if (count == 0) {
+            eof = true;
+            break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            break;
+        if (errno == EINTR)
+            continue;
+        if (errno == EIO) {
+            eof = true;
+            break;
+        }
+        break;
+    }
+    if (m_dirty)
+        refresh();
+    if (eof && m_running) {
+        closeFd();
+        setRunning(false);
+    }
+}
+
+void TerminalSession::refresh() {
+    if (!m_vt || !m_screen)
+        return;
+    m_dirty = false;
+    QStringList lines;
+    lines.reserve(m_rows);
+    for (int row = 0; row < m_rows; ++row) {
+        QString line;
+        line.reserve(m_cols);
+        for (int col = 0; col < m_cols; ++col) {
+            VTermScreenCell cell {};
+            const VTermPos pos{row, col};
+            if (!vterm_screen_get_cell(m_screen, pos, &cell)) {
+                line += ' ';
+                continue;
+            }
+            if (cell.chars[0] == 0) {
+                line += ' ';
+                continue;
+            }
+            for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i] != 0; ++i)
+                line += QString::fromUcs4(reinterpret_cast<const char32_t *>(&cell.chars[i]), 1);
+            if (cell.width > 1)
+                col += cell.width - 1;
+        }
+        while (line.endsWith(' '))
+            line.chop(1);
+        lines << line;
+    }
+    while (!lines.isEmpty() && lines.last().isEmpty())
+        lines.removeLast();
+    const QString next = lines.join('\n');
+    VTermPos cursor{0, 0};
+    VTermState *state = vterm_obtain_state(m_vt);
+    if (state)
+        vterm_state_get_cursorpos(state, &cursor);
+    const bool changedText = next != m_text;
+    const bool changedCursor = cursor.row != m_cursorRow || cursor.col != m_cursorCol;
+    m_text = next;
+    m_cursorRow = cursor.row;
+    m_cursorCol = cursor.col;
+    if (changedText || changedCursor)
+        emit changed();
+}
+
+void TerminalSession::sendText(const QString &text) {
+    if (m_fd < 0 || text.isEmpty())
+        return;
+    const QByteArray data = text.toUtf8();
+    const char *ptr = data.constData();
+    qsizetype left = data.size();
+    while (left > 0) {
+        const ssize_t written = ::write(m_fd, ptr, size_t(left));
+        if (written > 0) {
+            ptr += written;
+            left -= written;
+        } else if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+        } else {
+            break;
+        }
+    }
+}
+
+void TerminalSession::sendKey(const QString &key, int modifiers) {
+    if (!m_running)
+        return;
+    QByteArray out;
+    if (key == "Enter" || key == "Return")
+        out = "\r";
+    else if (key == "Tab")
+        out = "\t";
+    else if (key == "Backspace")
+        out = "\x7f";
+    else if (key == "Escape")
+        out = "\x1b";
+    else if (key == "Up")
+        out = "\x1b[A";
+    else if (key == "Down")
+        out = "\x1b[B";
+    else if (key == "Right")
+        out = "\x1b[C";
+    else if (key == "Left")
+        out = "\x1b[D";
+    else if (key == "Home")
+        out = "\x1b[H";
+    else if (key == "End")
+        out = "\x1b[F";
+    else if (key == "PageUp")
+        out = "\x1b[5~";
+    else if (key == "PageDown")
+        out = "\x1b[6~";
+    else if (key == "Insert")
+        out = "\x1b[2~";
+    else if (key == "Delete")
+        out = "\x1b[3~";
+    else if (key == "Backtab") {
+        out = "\x1b[Z";
+    } else if (key == "Ctrl+C") {
+        out = "\x03";
+    } else if (key == "Ctrl+D") {
+        out = "\x04";
+    } else if (key == "Ctrl+L") {
+        out = "\x0c";
+    } else if (key == "Ctrl+Z") {
+        out = "\x1a";
+    } else if (key == "Ctrl+A") {
+        out = "\x01";
+    } else if (key == "Ctrl+E") {
+        out = "\x05";
+    } else if (key == "Ctrl+U") {
+        out = "\x15";
+    } else if (key == "Ctrl+K") {
+        out = "\x0b";
+    } else if (key == "Ctrl+W") {
+        out = "\x17";
+    } else if (key == "Ctrl+R") {
+        out = "\x12";
+    } else if (key == "Ctrl+P") {
+        out = "\x10";
+    } else if (key == "Ctrl+N") {
+        out = "\x0e";
+    } else if (key == "Ctrl+B") {
+        out = "\x02";
+    } else if (key == "Ctrl+F") {
+        out = "\x06";
+    } else if (key == "Space")
+        out = " ";
+    else if (key.startsWith("F") && key.size() <= 3 && key.mid(1).toInt() >= 1 && key.mid(1).toInt() <= 12) {
+        const int n = key.mid(1).toInt();
+        static const char *fn[] = {"\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~",
+                                   "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~"};
+        out = fn[n - 1];
+    } else if (key.size() == 1) {
+        if (modifiers & Qt::ControlModifier) {
+            const char c = key.at(0).toUpper().toLatin1();
+            if (c >= '@' && c <= '_')
+                out = QByteArray(1, char(c & 0x1f));
+        } else {
+            out = (modifiers & Qt::AltModifier ? QByteArray("\x1b") : QByteArray()) + key.toUtf8();
+        }
+    }
+    if (!out.isEmpty())
+        sendText(QString::fromLatin1(out));
+}
+
+void TerminalSession::resize(int cols, int rows) {
+    if (cols == m_cols && rows == m_rows)
+        return;
+    applySize(cols, rows);
+    if (m_running)
+        readOutput();
+}
+
+void TerminalSession::restart() {
+    if (m_workingDir.isEmpty())
+        return;
+    const QString dir = m_workingDir;
+    const QString program = m_program;
+    const QStringList args = m_args;
+    const bool shell = m_shell;
+    const int cols = m_cols;
+    const int rows = m_rows;
+    startProcess(dir, program, args, shell, cols, rows);
+}
+
+void TerminalSession::stop() {
+    m_exitTimer->stop();
+    closeFd();
+    if (m_pid > 0) {
+        ::kill(pid_t(m_pid), SIGHUP);
+        int status = 0;
+        for (int i = 0; i < 20; ++i) {
+            if (waitpid(pid_t(m_pid), &status, WNOHANG) == pid_t(m_pid))
+                break;
+            usleep(10000);
+        }
+        if (waitpid(pid_t(m_pid), &status, WNOHANG) == 0) {
+            ::kill(pid_t(m_pid), SIGKILL);
+            waitpid(pid_t(m_pid), &status, 0);
+        }
+        m_pid = -1;
+    }
+    setRunning(false);
+}
