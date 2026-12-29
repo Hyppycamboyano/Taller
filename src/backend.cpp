@@ -4464,7 +4464,7 @@ void Backend::checkForUpdates(bool force) {
 
 QString Backend::appVersion() const {
     return QCoreApplication::applicationVersion().isEmpty()
-               ? QStringLiteral("0.6.0")
+               ? QStringLiteral("0.6.1")
                : QCoreApplication::applicationVersion();
 }
 

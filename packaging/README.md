@@ -30,7 +30,7 @@ resultado en `dist/Taller-<versión>-x86_64.AppImage`.
 ```bash
 chmod +x packaging/appimage/build-appimage.sh
 ./packaging/appimage/build-appimage.sh
-./dist/Taller-0.6.0-x86_64.AppImage
+./dist/Taller-0.6.1-x86_64.AppImage
 ```
 
 Variables opcionales: `BUILD_DIR`, `APPDIR`, `TOOLS_DIR`, `OUTPUT_DIR`.

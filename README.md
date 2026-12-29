@@ -159,7 +159,7 @@ El panel también funciona sin Omarchy, con el tema oscuro y el acelerador
 
   ```bash
   ./packaging/appimage/build-appimage.sh
-  ./dist/Taller-0.6.0-x86_64.AppImage
+  ./dist/Taller-0.6.1-x86_64.AppImage
   ```
 
   La primera vez descarga las herramientas en `packaging/appimage/tools/`.
