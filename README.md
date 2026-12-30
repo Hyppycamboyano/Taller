@@ -9,6 +9,28 @@ en pestañas inferiores.
 
 ![Taller con un repositorio de ejemplo abierto](docs/screenshot.png)
 
+## Descargas
+
+Descarga directa de la última versión publicada (**Taller 0.6.2**); no hace falta
+buscar entre releases:
+
+- **Ubuntu/Debian (`.deb`)**: [Taller-0.6.2-amd64.deb](https://github.com/Hyppycamboyano/Taller/releases/download/v0.6.2/Taller-0.6.2-amd64.deb)
+- **Fedora/RHEL (`.rpm`)**: [Taller-0.6.2-x86_64.rpm](https://github.com/Hyppycamboyano/Taller/releases/download/v0.6.2/Taller-0.6.2-x86_64.rpm)
+- **Arch Linux (`.pkg.tar.zst`)**: [Taller-0.6.2-x86_64.pkg.tar.zst](https://github.com/Hyppycamboyano/Taller/releases/download/v0.6.2/Taller-0.6.2-x86_64.pkg.tar.zst)
+- **Windows (`-setup.exe`)**: [Taller-0.6.2-setup.exe](https://github.com/Hyppycamboyano/Taller/releases/download/v0.6.2/Taller-0.6.2-setup.exe)
+
+Instalación rápida:
+
+```bash
+sudo apt install ./Taller-0.6.2-amd64.deb        # Ubuntu/Debian
+sudo dnf install ./Taller-0.6.2-x86_64.rpm       # Fedora/RHEL
+sudo pacman -U ./Taller-0.6.2-x86_64.pkg.tar.zst # Arch Linux
+```
+
+En Windows ejecuta `Taller-0.6.2-setup.exe` y sigue el asistente. Hay más
+detalles y versiones anteriores en [`packages/README.md`](packages/README.md) y
+en [GitHub Releases](https://github.com/Hyppycamboyano/Taller/releases).
+
 La aplicación sigue en vivo el tema y el tamaño de texto de Omarchy. El idioma
 de la interfaz se elige en **Ajustes** (**Castellano** por defecto, o
 **Inglés**). Trabaja con archivos locales: al arrancar por primera vez no abre
