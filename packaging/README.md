@@ -83,20 +83,26 @@ sudo pacman -U ./dist/Taller-0.6.2-x86_64.pkg.tar.zst
 `packaging/windows/build-windows.sh` se ejecuta en una shell MSYS2 MINGW64 con
 Qt 6, libvterm, CMake, Ninja y GCC. Compila con el backend ConPTY, ejecuta
 `windeployqt` y copia las DLL de tiempo de ejecución a
-`dist/Taller-<versión>-windows/`. Después, Inno Setup crea el instalador con
-`packaging/windows/taller.iss`:
+`dist/Taller-<versión>-windows/`. El bundle debe incluir un `qt.conf` con
+`Plugins = .` y `QmlImports = qml` (lo genera el despliegue manual o se puede
+añadir al bundle).
+
+Después hay dos instaladores posibles:
+
+- **NSIS** (`makensis`, funciona también en Linux sin Windows):
+  `packaging/windows/taller.nsi`, invocado desde
+  `./packaging/windows/build-nsis.sh`.
+- **Inno Setup** (`ISCC.exe` en Windows): `packaging/windows/taller.iss`, que
+  usa el mismo bundle.
 
 ```bash
+# Bundle + instalador NSIS (por ejemplo desde MSYS2 o un contenedor con makensis)
 bash packaging/windows/build-windows.sh
-"/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
-  "/DAppVersion=0.6.2" \
-  "/DStageDir=$(cygpath -w "$PWD/dist/Taller-0.6.2-windows")" \
-  "/DOutputDir=$(cygpath -w "$PWD/dist")" \
-  packaging/windows/taller.iss
+./packaging/windows/build-nsis.sh
 ```
 
 Variables opcionales de los scripts Linux: `VERSION`, `OUTPUT_DIR`,
-`BUILD_DIR`; en Windows también `STAGE_DIR`.
+`BUILD_DIR`; en Windows también `STAGE_DIR` y `OUT_FILE`.
 
 ## Instalación local
 
