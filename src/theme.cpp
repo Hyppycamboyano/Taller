@@ -215,17 +215,17 @@ void Theme::reload() {
     // re-arm after every change. Watching the nearest existing ancestor means
     // installing Omarchy later works without restarting the app.
     QString ancestor = m_directory;
-    while (!QFileInfo::exists(ancestor) && ancestor != "/")
+    while (!QFileInfo::exists(ancestor) && !QDir(ancestor).isRoot())
         ancestor = QFileInfo(ancestor).absolutePath();
     QString shellAncestor = QFileInfo(m_shellConfig).absolutePath();
-    while (!QFileInfo::exists(shellAncestor) && shellAncestor != "/")
+    while (!QFileInfo::exists(shellAncestor) && !QDir(shellAncestor).isRoot())
         shellAncestor = QFileInfo(shellAncestor).absolutePath();
     QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
                            m_directory + "/theme", m_directory + "/theme/colors.toml",
                            shellAncestor, m_shellConfig};
     candidates.removeDuplicates();
     for (const auto &path : candidates)
-        if (QFileInfo::exists(path))
+        if (QFileInfo::exists(path) && !QDir(path).isRoot())
             m_watcher.addPath(path);
 
     const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");

@@ -164,10 +164,16 @@ El panel también funciona sin Omarchy, con el tema oscuro y el acelerador
 
   ```bash
   ./packaging/appimage/build-appimage.sh
-  ./dist/Taller-0.6.1-x86_64.AppImage
+  ./dist/Taller-0.6.2-x86_64.AppImage
   ```
 
   La primera vez descarga las herramientas en `packaging/appimage/tools/`.
+
+- **Paquetes de escritorio**: cada etiqueta `v*` publica en
+  [GitHub Releases](https://github.com/Hyppycamboyano/Taller/releases)
+  paquetes descargables para Ubuntu/Debian (`.deb`), Fedora/RHEL (`.rpm`),
+  Arch Linux (`.pkg.tar.zst`) y Windows (`-setup.exe`). Los scripts para
+  generarlos están en `packaging/linux/` y `packaging/windows/`.
 - Más detalles en [`packaging/README.md`](packaging/README.md).
 
 ## Desarrollo

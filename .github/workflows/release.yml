@@ -1,7 +1,9 @@
 name: Release
 
 on:
+  pull_request:
   push:
+    branches: [main, master]
     tags:
       - 'v*'
 
@@ -9,26 +11,169 @@ permissions:
   contents: write
 
 jobs:
+  deb:
+    name: Build .deb (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake dpkg-dev \
+            qt6-base-dev qt6-declarative-dev libvterm-dev libqt6svg6-dev
+
+      - name: Build package
+        run: ./packaging/linux/build-deb.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/Taller-*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: Build .rpm (Fedora 42)
+    runs-on: ubuntu-24.04
+    container: fedora:42
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for the checkout
+        run: dnf -y install git tar gzip
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          dnf -y install \
+            rpm-build cmake gcc-c++ make git tar gzip \
+            qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel \
+            libvterm-devel
+
+      - name: Build package
+        run: ./packaging/linux/build-rpm.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/Taller-*.rpm
+          if-no-files-found: error
+
+  arch:
+    name: Build Arch package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for the checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          pacman -S --noconfirm --needed \
+            base-devel cmake git qt6-base qt6-declarative qt6-svg libvterm
+
+      - name: Build package
+        run: |
+          useradd -m builder
+          chown -R builder .
+          su builder -c './packaging/linux/build-arch.sh'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/Taller-*.pkg.tar.zst
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-qt6-base
+            mingw-w64-x86_64-qt6-declarative
+            mingw-w64-x86_64-qt6-svg
+            mingw-w64-x86_64-qt6-tools
+            mingw-w64-x86_64-libvterm
+
+      - name: Build and deploy bundle
+        shell: msys2 {0}
+        run: bash packaging/windows/build-windows.sh
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern '^project\(taller VERSION ([^ ]+)').Matches[0].Groups[1].Value
+          $stage = Join-Path (Get-Location) "dist\Taller-$version-windows"
+          $out = Join-Path (Get-Location) "dist"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$out" "packaging\windows\taller.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Taller-*-setup.exe
+          if-no-files-found: error
+
   release:
     name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [deb, rpm, arch, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Create release from tag
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh artifacts
+
+      - name: Create release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists."
-            exit 0
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            notes=".github/release-notes/${tag}.md"
+            if [ -f "$notes" ]; then
+              gh release create "$tag" --title "Taller ${tag#v}" --notes-file "$notes" --verify-tag
+            else
+              gh release create "$tag" --title "Taller ${tag#v}" --generate-notes --verify-tag
+            fi
           fi
-          notes=".github/release-notes/${tag}.md"
-          if [ -f "$notes" ]; then
-            gh release create "$tag" --title "Taller ${tag#v}" --notes-file "$notes" --verify-tag
-          else
-            gh release create "$tag" --title "Taller ${tag#v}" --generate-notes --verify-tag
-          fi
+          gh release upload "$tag" artifacts/* --clobber

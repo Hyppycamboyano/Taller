@@ -17,7 +17,7 @@ build_dir="${BUILD_DIR:-$root/build-appimage}"
 appdir="${APPDIR:-$root/packaging/appimage/Taller.AppDir}"
 tools_dir="${TOOLS_DIR:-$root/packaging/appimage/tools}"
 output_dir="${OUTPUT_DIR:-$root/dist}"
-version="$(sed -n 's/.*setApplicationVersion("\([^"]*\)").*/\1/p' "$root/src/main.cpp")"
+version="$(sed -n 's/^project(taller VERSION \([^ ]*\).*/\1/p' "$root/CMakeLists.txt")"
 
 mkdir -p "$tools_dir" "$output_dir"
 export APPIMAGE_EXTRACT_AND_RUN=1

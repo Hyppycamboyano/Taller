@@ -998,7 +998,12 @@ void Backend::parseStatus(const QString &text) {
 
 void Backend::runDiffFor(const QString &path, const std::function<void(const QString &)> &done) {
     if (m_untrackedPaths.contains(path)) {
-        runGit({"diff", "--no-index", "--", "/dev/null", path},
+#ifdef Q_OS_WIN
+        const QString nullDevice = QStringLiteral("NUL");
+#else
+        const QString nullDevice = QStringLiteral("/dev/null");
+#endif
+        runGit({"diff", "--no-index", "--", nullDevice, path},
                [done](int, const QByteArray &out, const QString &) { done(QString::fromUtf8(out)); });
         return;
     }
@@ -4477,7 +4482,7 @@ void Backend::checkForUpdates(bool force) {
 
 QString Backend::appVersion() const {
     return QCoreApplication::applicationVersion().isEmpty()
-               ? QStringLiteral("0.6.1")
+               ? QStringLiteral("0.6.2")
                : QCoreApplication::applicationVersion();
 }
 

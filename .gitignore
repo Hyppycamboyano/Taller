@@ -3,3 +3,8 @@
 /build-appimage/
 /packaging/appimage/Taller.AppDir/
 /packaging/appimage/tools/
+
+# Package build directories
+/build-deb/
+/build-rpm/
+/build-arch-pkg/

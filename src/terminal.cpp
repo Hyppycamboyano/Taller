@@ -4,9 +4,24 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSocketNotifier>
+#include <QMetaObject>
 #include <QStandardPaths>
 #include <QTimer>
+
+#ifdef Q_OS_WIN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <cwchar>
+#include <string>
+#include <vector>
+#else
+#include <QSocketNotifier>
 
 #include <cerrno>
 #include <csignal>
@@ -17,6 +32,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 #include <vterm.h>
 
 namespace {
@@ -31,6 +47,61 @@ VTermModifier vtermModifier(int modifiers) {
         result |= VTERM_MOD_CTRL;
     return static_cast<VTermModifier>(result);
 }
+
+#ifdef Q_OS_WIN
+std::wstring quoteWindowsArg(const std::wstring &arg) {
+    if (arg.empty())
+        return L"\"\"";
+    if (arg.find_first_of(L" \t\n\v\"") == std::wstring::npos)
+        return arg;
+    std::wstring quoted = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(L'"');
+            backslashes = 0;
+        } else {
+            quoted.append(backslashes, L'\\');
+            backslashes = 0;
+            quoted.push_back(c);
+        }
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+
+std::vector<wchar_t> windowsEnvironment() {
+    std::vector<std::wstring> entries;
+    LPWCH environment = GetEnvironmentStringsW();
+    if (environment) {
+        for (const wchar_t *entry = environment; *entry; entry += wcslen(entry) + 1) {
+            const std::wstring line(entry);
+            if (line.rfind(L"TERM=", 0) == 0 || line.rfind(L"COLORTERM=", 0) == 0
+                || line.rfind(L"QML2_IMPORT_PATH=", 0) == 0)
+                continue;
+            entries.push_back(line);
+        }
+        FreeEnvironmentStringsW(environment);
+    }
+    entries.emplace_back(L"TERM=xterm-256color");
+    entries.emplace_back(L"COLORTERM=truecolor");
+    std::sort(entries.begin(), entries.end(), [](const std::wstring &a, const std::wstring &b) {
+        return CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE)
+               == CSTR_LESS_THAN;
+    });
+    std::vector<wchar_t> block;
+    for (const std::wstring &line : entries) {
+        block.insert(block.end(), line.begin(), line.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+#endif
 
 } // namespace
 
@@ -104,6 +175,21 @@ TerminalSession::TerminalSession(QObject *parent) : QObject(parent) {
     m_exitTimer = new QTimer(this);
     m_exitTimer->setInterval(250);
     connect(m_exitTimer, &QTimer::timeout, this, [this] {
+#ifdef Q_OS_WIN
+        if (!m_running || !m_processHandle)
+            return;
+        void *process = m_processHandle;
+        if (WaitForSingleObject(HANDLE(process), 0) != WAIT_OBJECT_0)
+            return;
+        // Let the reader thread drain the last ConPTY output, then clean up.
+        m_exitTimer->stop();
+        QTimer::singleShot(200, this, [this, process] {
+            if (m_processHandle == process && m_running) {
+                closeFd();
+                setRunning(false);
+            }
+        });
+#else
         if (!m_running || m_pid <= 0)
             return;
         int status = 0;
@@ -113,6 +199,7 @@ TerminalSession::TerminalSession(QObject *parent) : QObject(parent) {
             readOutput();
             setRunning(false);
         }
+#endif
     });
 }
 
@@ -141,6 +228,30 @@ void TerminalSession::setTitle(const QString &title) {
 }
 
 void TerminalSession::closeFd() {
+#ifdef Q_OS_WIN
+    m_stopping = true;
+    if (m_processHandle)
+        TerminateProcess(HANDLE(m_processHandle), 0);
+    if (m_hpc) {
+        ClosePseudoConsole(HPCON(m_hpc));
+        m_hpc = nullptr;
+    }
+    if (m_inputWrite) {
+        CloseHandle(HANDLE(m_inputWrite));
+        m_inputWrite = nullptr;
+    }
+    if (m_reader.joinable())
+        m_reader.join();
+    if (m_outputRead) {
+        CloseHandle(HANDLE(m_outputRead));
+        m_outputRead = nullptr;
+    }
+    if (m_processHandle) {
+        WaitForSingleObject(HANDLE(m_processHandle), 1000);
+        CloseHandle(HANDLE(m_processHandle));
+        m_processHandle = nullptr;
+    }
+#else
     if (m_notifier) {
         m_notifier->setEnabled(false);
         m_notifier->deleteLater();
@@ -150,6 +261,7 @@ void TerminalSession::closeFd() {
         ::close(m_fd);
         m_fd = -1;
     }
+#endif
 }
 
 void TerminalSession::applySize(int cols, int rows) {
@@ -161,12 +273,17 @@ void TerminalSession::applySize(int cols, int rows) {
     m_rows = rows;
     if (m_vt)
         vterm_set_size(m_vt, rows, cols);
+#ifdef Q_OS_WIN
+    if (m_hpc)
+        ResizePseudoConsole(HPCON(m_hpc), COORD{SHORT(cols), SHORT(rows)});
+#else
     if (m_fd >= 0) {
         struct winsize size {};
         size.ws_col = ushort(cols);
         size.ws_row = ushort(rows);
         ioctl(m_fd, TIOCSWINSZ, &size);
     }
+#endif
     m_dirty = true;
 }
 
@@ -209,6 +326,37 @@ bool TerminalSession::startProcess(const QString &workingDir, const QString &pro
     vterm_screen_reset(m_screen, 1);
 
     QString executable = program;
+    QStringList finalArgs = args;
+#ifdef Q_OS_WIN
+    if (shell) {
+        const QString powershell = QStandardPaths::findExecutable("powershell.exe");
+        const QString pwsh = QStandardPaths::findExecutable("pwsh.exe");
+        const QString comspec = QString::fromLocal8Bit(qgetenv("COMSPEC"));
+        if (!powershell.isEmpty()) {
+            executable = powershell;
+            finalArgs.prepend("-NoLogo");
+        } else if (!pwsh.isEmpty()) {
+            executable = pwsh;
+            finalArgs.prepend("-NoLogo");
+        } else if (!comspec.isEmpty()) {
+            executable = comspec;
+        } else {
+            executable = QStringLiteral("cmd.exe");
+        }
+    } else if (!QDir::isAbsolutePath(program)) {
+        QString found = QStandardPaths::findExecutable(program);
+        if (found.isEmpty()) {
+            static const QStringList extensions{".exe", ".cmd", ".bat", ".com"};
+            for (const QString &extension : extensions) {
+                found = QStandardPaths::findExecutable(program + extension);
+                if (!found.isEmpty())
+                    break;
+            }
+        }
+        if (!found.isEmpty())
+            executable = found;
+    }
+#else
     if (shell) {
         const QByteArray envShell = qgetenv("SHELL");
         executable = envShell.isEmpty() ? QStringLiteral("/bin/bash") : QString::fromLocal8Bit(envShell);
@@ -221,11 +369,141 @@ bool TerminalSession::startProcess(const QString &workingDir, const QString &pro
         if (!found.isEmpty())
             executable = found;
     }
+#endif
     if (!QFileInfo(workingDir).isDir()) {
         setRunning(false, tr("The folder does not exist: %1").arg(workingDir));
         return false;
     }
 
+#ifdef Q_OS_WIN
+    // Windows has no forkpty; ConPTY gives opencode a real pseudo-terminal.
+    const bool isBatch = executable.endsWith(".cmd", Qt::CaseInsensitive)
+                         || executable.endsWith(".bat", Qt::CaseInsensitive);
+    const std::wstring appPath = QDir::toNativeSeparators(executable).toStdWString();
+    std::wstring commandLine;
+    std::wstring application;
+    if (isBatch) {
+        const QString comspec = QString::fromLocal8Bit(qgetenv("COMSPEC"));
+        const std::wstring cmdExe = QDir::toNativeSeparators(
+            comspec.isEmpty() ? QStringLiteral("cmd.exe") : comspec).toStdWString();
+        std::wstring inner = quoteWindowsArg(appPath);
+        for (const QString &arg : finalArgs)
+            inner += L" " + quoteWindowsArg(arg.toStdWString());
+        commandLine = quoteWindowsArg(cmdExe) + L" /d /s /c \"" + inner + L"\"";
+    } else {
+        application = appPath;
+        commandLine = quoteWindowsArg(appPath);
+        for (const QString &arg : finalArgs)
+            commandLine += L" " + quoteWindowsArg(arg.toStdWString());
+    }
+    const std::wstring workDir = workingDir.isEmpty()
+        ? std::wstring() : QDir::toNativeSeparators(workingDir).toStdWString();
+
+    HANDLE inputRead = nullptr, inputWrite = nullptr, outputRead = nullptr, outputWrite = nullptr;
+    const auto closePipes = [&] {
+        if (inputRead) CloseHandle(inputRead);
+        if (inputWrite) CloseHandle(inputWrite);
+        if (outputRead) CloseHandle(outputRead);
+        if (outputWrite) CloseHandle(outputWrite);
+        inputRead = inputWrite = outputRead = outputWrite = nullptr;
+    };
+    if (!CreatePipe(&inputRead, &inputWrite, nullptr, 0)
+        || !CreatePipe(&outputRead, &outputWrite, nullptr, 0)) {
+        const DWORD error = GetLastError();
+        closePipes();
+        setRunning(false, tr("Could not start the terminal: %1").arg(QString::number(error)));
+        return false;
+    }
+    HPCON hpc = nullptr;
+    const COORD size{SHORT(cols), SHORT(rows)};
+    const HRESULT hr = CreatePseudoConsole(size, inputRead, outputWrite, 0, &hpc);
+    if (FAILED(hr) || !hpc) {
+        closePipes();
+        setRunning(false, tr("Could not start the terminal: %1").arg(QString::number(GetLastError())));
+        return false;
+    }
+
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuffer(attrSize ? attrSize : 1);
+    auto *attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuffer.data());
+    const bool attrInitialized = InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
+    const bool attrReady = attrInitialized
+        && UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                     hpc, sizeof(hpc), nullptr, nullptr) != FALSE;
+    if (!attrReady) {
+        const DWORD error = GetLastError();
+        if (attrInitialized)
+            DeleteProcThreadAttributeList(attrList);
+        ClosePseudoConsole(hpc);
+        closePipes();
+        setRunning(false, tr("Could not start the terminal: %1").arg(QString::number(error)));
+        return false;
+    }
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attrList;
+    PROCESS_INFORMATION process{};
+    std::vector<wchar_t> command(commandLine.begin(), commandLine.end());
+    command.push_back(L'\0');
+    std::vector<wchar_t> environment = windowsEnvironment();
+    const wchar_t *appName = application.empty() ? nullptr : application.c_str();
+    const BOOL started = CreateProcessW(appName, command.data(), nullptr, nullptr, FALSE,
+                                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                        environment.data(), workDir.empty() ? nullptr : workDir.c_str(),
+                                        &startup.StartupInfo, &process);
+    DeleteProcThreadAttributeList(attrList);
+    CloseHandle(inputRead);
+    CloseHandle(outputWrite);
+    inputRead = nullptr;
+    outputWrite = nullptr;
+    if (!started) {
+        const DWORD error = GetLastError();
+        ClosePseudoConsole(hpc);
+        closePipes();
+        setRunning(false, tr("Could not start the terminal: %1").arg(QString::number(error)));
+        return false;
+    }
+    CloseHandle(process.hThread);
+    m_hpc = hpc;
+    m_inputWrite = inputWrite;
+    m_outputRead = outputRead;
+    m_processHandle = process.hProcess;
+    inputWrite = nullptr;
+    outputRead = nullptr;
+    m_stopping = false;
+
+    HANDLE readerPipe = HANDLE(m_outputRead);
+    m_reader = std::thread([this, readerPipe] {
+        char buffer[8192];
+        for (;;) {
+            DWORD count = 0;
+            const BOOL ok = ReadFile(readerPipe, buffer, sizeof(buffer), &count, nullptr);
+            if (!ok || count == 0)
+                break;
+            const QByteArray data(buffer, int(count));
+            QMetaObject::invokeMethod(this, [this, data] {
+                if (!m_vt)
+                    return;
+                vterm_input_write(m_vt, data.constData(), size_t(data.size()));
+                m_dirty = true;
+                refresh();
+            }, Qt::QueuedConnection);
+        }
+        if (!m_stopping) {
+            QMetaObject::invokeMethod(this, [this] {
+                if (!m_running)
+                    return;
+                closeFd();
+                setRunning(false);
+            }, Qt::QueuedConnection);
+        }
+    });
+    setRunning(true);
+    refresh();
+    return true;
+#else
     struct winsize size {};
     size.ws_col = ushort(cols);
     size.ws_row = ushort(rows);
@@ -265,6 +543,7 @@ bool TerminalSession::startProcess(const QString &workingDir, const QString &pro
     setRunning(true);
     refresh();
     return true;
+#endif
 }
 
 void TerminalSession::startShell(const QString &workingDir, int cols, int rows) {
@@ -277,6 +556,10 @@ void TerminalSession::startCommand(const QString &workingDir, const QString &pro
 }
 
 void TerminalSession::readOutput() {
+#ifdef Q_OS_WIN
+    // Output arrives on the main thread from the ConPTY reader thread.
+    return;
+#else
     if (m_fd < 0 || !m_vt)
         return;
     bool eof = false;
@@ -308,6 +591,7 @@ void TerminalSession::readOutput() {
         closeFd();
         setRunning(false);
     }
+#endif
 }
 
 QString TerminalSession::cellsToText(const void *rawCells, int cols) {
@@ -388,7 +672,22 @@ void TerminalSession::refresh() {
 }
 
 void TerminalSession::writePty(const QByteArray &data) {
-    if (m_fd < 0 || data.isEmpty())
+    if (data.isEmpty())
+        return;
+#ifdef Q_OS_WIN
+    if (!m_inputWrite)
+        return;
+    const char *ptr = data.constData();
+    qsizetype left = data.size();
+    while (left > 0) {
+        DWORD written = 0;
+        if (!WriteFile(HANDLE(m_inputWrite), ptr, DWORD(left), &written, nullptr) || written == 0)
+            break;
+        ptr += written;
+        left -= written;
+    }
+#else
+    if (m_fd < 0)
         return;
     const char *ptr = data.constData();
     qsizetype left = data.size();
@@ -404,11 +703,19 @@ void TerminalSession::writePty(const QByteArray &data) {
             break;
         }
     }
+#endif
 }
 
 void TerminalSession::sendText(const QString &text) {
-    if (m_fd < 0 || text.isEmpty())
+    if (text.isEmpty())
         return;
+#ifdef Q_OS_WIN
+    if (!m_inputWrite)
+        return;
+#else
+    if (m_fd < 0)
+        return;
+#endif
     writePty(text.toUtf8());
 }
 
@@ -614,6 +921,7 @@ void TerminalSession::restart() {
 void TerminalSession::stop() {
     m_exitTimer->stop();
     closeFd();
+#ifndef Q_OS_WIN
     if (m_pid > 0) {
         ::kill(pid_t(m_pid), SIGHUP);
         int status = 0;
@@ -628,5 +936,6 @@ void TerminalSession::stop() {
         }
         m_pid = -1;
     }
+#endif
     setRunning(false);
 }

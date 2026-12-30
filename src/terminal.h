@@ -6,6 +6,11 @@
 #include <QVariantList>
 #include <QVector>
 
+#ifdef Q_OS_WIN
+#include <atomic>
+#include <thread>
+#endif
+
 struct VTerm;
 struct VTermScreen;
 class QSocketNotifier;
@@ -80,10 +85,20 @@ private:
 
     VTerm *m_vt = nullptr;
     VTermScreen *m_screen = nullptr;
-    QSocketNotifier *m_notifier = nullptr;
     QTimer *m_exitTimer = nullptr;
+#ifdef Q_OS_WIN
+    // ConPTY handles, kept as void* so Windows headers stay out of this header.
+    void *m_hpc = nullptr;
+    void *m_inputWrite = nullptr;
+    void *m_outputRead = nullptr;
+    void *m_processHandle = nullptr;
+    std::thread m_reader;
+    std::atomic<bool> m_stopping{false};
+#else
+    QSocketNotifier *m_notifier = nullptr;
     int m_fd = -1;
     qint64 m_pid = -1;
+#endif
     int m_rows = 28;
     int m_cols = 100;
     int m_cursorRow = 0;
